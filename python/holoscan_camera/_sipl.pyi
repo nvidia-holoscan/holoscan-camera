@@ -8,6 +8,14 @@ from enum import Enum
 class PixelFormat(Enum):
     RAW_10 = 1
     RAW_12 = 2
+    UYVY = 3
+    YUYV = 4
+
+class YUV422SensorOverride:
+    sensor_name: str
+    pixel_order: int
+    link_restore_delay_ms: int
+    def __init__(self) -> None: ...
 
 class BayerFormat(Enum):
     BGGR = 0
@@ -37,6 +45,8 @@ class SIPLCaptureService:
         nito_base_path: str = "/var/nvidia/nvcam/settings/sipl",
         timeout_us: int = 3_000_000,
         cuda_device: int = 0,
+        link_masks: list[int] = [],
+        yuv422_overrides: list[YUV422SensorOverride] = [],
     ) -> None: ...
     def __holoscan_constructor_handle__(self, type_name: str) -> object: ...
     @staticmethod

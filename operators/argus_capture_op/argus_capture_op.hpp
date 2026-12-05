@@ -13,6 +13,7 @@
 #include <holoscan/core/operator_spec.hpp>
 #include <holoscan/core/parameter_schema.hpp>
 #include <holoscan/core/temporal_contract.hpp>
+#include <holoscan/sensor_io/diagnostics_schema.hpp>
 #include <holoscan/sensor_io/image_metadata.hpp>
 #include <holoscan/sensor_io/sensor_schema_package.hpp>
 
@@ -126,6 +127,13 @@ class ArgusCaptureOp final : public holoscan::Operator<> {
 
   holoscan::Output<holoscan::schema::ImageT> frame;
   holoscan::Output<ArgusFrameMetadataT> metadata;
+  /// Cumulative acquisition health, published the first time each stream has something to report
+  /// and then only when it changes. A frame is dropped when it was acquired and then discarded by the bounded queue,
+  /// drained as a stale backlog, or refused by the frame port. A timeout is each expiry, while no
+  /// frame arrives, of three frame periods at the requested rate (never shorter than 100 ms),
+  /// reported while the stall lasts; the fatal timeout_ms deadline is unchanged. The metadata
+  /// port's queue_drops, publication_drops, and capture_timeouts keep their existing meaning.
+  holoscan::Output<holoscan::schema::AcquisitionHealthT> health;
 
  private:
   struct Impl;

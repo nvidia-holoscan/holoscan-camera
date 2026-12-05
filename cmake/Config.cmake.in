@@ -7,7 +7,7 @@
 # beside it) needs the holoscan::core / holoscan::sensor_io imported targets the exports link.
 if(NOT TARGET holoscan::core)
     include(CMakeFindDependencyMacro)
-    find_dependency(holoscan 5.0.0 COMPONENTS core sensor_io)
+    find_dependency(holoscan 5.1.0 COMPONENTS core sensor_io)
 endif()
 
 # The package config is discoverable in <libdir>/cmake/@ARG_NAME@; the exported targets share

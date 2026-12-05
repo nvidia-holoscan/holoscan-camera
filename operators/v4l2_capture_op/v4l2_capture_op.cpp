@@ -20,6 +20,7 @@
 #include <cuda_runtime.h>  // NOLINT(build/include_order)
 #include <holoscan/logger/logger.hpp>
 
+#include "acquisition_health/acquisition_health.hpp"
 #include "v4l2_capture_op/v4l2_device.hpp"
 // clang-format on
 
@@ -204,6 +205,21 @@ void log_device_lost(std::uint64_t encoded) noexcept {
         "consecutive waits, so the run is failed",
         static_cast<std::int32_t>(encoded >> 32U),
         static_cast<std::uint32_t>(encoded & 0xFFFFFFFFU), kReaderFailureTolerance);
+  } catch (...) {
+  }
+}
+
+/// @brief Report that kWarmUp could not resolve the reference clock, from a `noexcept` context.
+/// @param error The resolution failure, whose message names the clock and the operator.
+/// @see log_failure for why the catch is empty.
+/// @note A warning rather than an error: an embedded Graph that declares no default clock reaches
+/// this on every bring-up, and the first activation still primes against its own clock.
+void log_clock_unresolved(const holoscan::Error& error) noexcept {
+  try {
+    HOLOSCAN_LOG_WARN(
+        "v4l2 capture: the reference clock could not be resolved at kWarmUp ({}); the first "
+        "activation primes the capture timestamps instead",
+        error.message);
   } catch (...) {
   }
 }
@@ -428,12 +444,18 @@ void V4l2CaptureOp::setup(holoscan::OperatorSpec& spec) {
   // because the published payload is the packed YUYV frame and a row of it is 2 * width bytes. The
   // pixel structure within a row is the encoding's to state, not the shape's.
   spec.output(frame, "frame")
+      .produces_field(holoscan::schema::ImageFields::encoding,
+                      {holoscan::schema::ImageEncoding_YUYV})
       .max_emits_per_compute(1U)
       .produces_tensor(holoscan::TensorOutputSpec{
-          .representation = {.memory_kind = memory_kind_, .dtype = kFrameElementDtype, .rank = 2U},
+          .representation = {.memory_kind = memory_kind_,
+                             .dtype = kFrameElementDtype,
+                             .rank = 2U,
+                             .strides = holoscan::TensorStridePolicy::kContiguousOnly},
           .bounds = holoscan::tensor_bounds(capture_bytes_),
           .storage = holoscan::TensorOutputStorage::kRuntimePool,
       });
+  spec.output(health, "health").max_emits_per_compute(1U);
   // The reader thread owns the descriptor wait; this is how it wakes the operator.
   //
   // Two sender records rather than one, for the restart replay and not for concurrency: only the
@@ -455,6 +477,7 @@ void V4l2CaptureOp::setup(holoscan::OperatorSpec& spec) {
       .stage(holoscan::LifecycleStage::kConfigure, &V4l2CaptureOp::on_configure)
       .stage(holoscan::LifecycleStage::kDiscover, &V4l2CaptureOp::on_discover)
       .stage(holoscan::LifecycleStage::kAllocate, &V4l2CaptureOp::on_allocate)
+      .stage(holoscan::LifecycleStage::kWarmUp, &V4l2CaptureOp::on_warm_up)
       .stage(holoscan::LifecycleStage::kArm, &V4l2CaptureOp::on_arm)
       .stage(holoscan::LifecycleStage::kStart, &V4l2CaptureOp::on_start)
       .stage(holoscan::LifecycleStage::kStop, &V4l2CaptureOp::on_stop)
@@ -511,6 +534,32 @@ holoscan::LifecycleStatus V4l2CaptureOp::on_allocate(holoscan::LifecycleContext&
   });
 }
 
+holoscan::LifecycleStatus V4l2CaptureOp::on_warm_up(holoscan::LifecycleContext& context) noexcept {
+  return guards_.run<holoscan::LifecycleStage::kWarmUp>([this, &context]() noexcept {
+    // kWarmUp exists so settling finishes before the operator becomes activatable, which keeps the
+    // paired clock reads off the first frame and reports a failed prime before streaming begins.
+    //
+    // Capture times stay in the activation clock's domain, the one compute() reads through
+    // ExecutionContext::clock(). That is the root Graph's default, while this stage can resolve
+    // only the owning Graph's default. The two agree for a root camera and for an embedded one
+    // whose default is bound to the root's; otherwise compute() sees a different clock ID and
+    // primes again, so the early prime is lost but the published domain does not change.
+    //
+    // A restart from kArm or kStart does not replay this stage, and needs no new prime: the device
+    // stays open, and only closing it unbinds the discipline. Neither a failed resolution nor a
+    // failed prime fails bring-up. A device that cannot settle still captures, and its frames carry
+    // no capture time until compute() settles the discipline, which keeps retrying from every
+    // activation exactly as it did before this stage primed.
+    auto reference = context.resolve_clock(holoscan::ClockKey::default_clock());
+    if (!reference) {
+      log_clock_unresolved(reference.error());
+      return holoscan::LifecycleStatus::kOk;
+    }
+    ensure_clock_bound(*reference);
+    return holoscan::LifecycleStatus::kOk;
+  });
+}
+
 holoscan::LifecycleStatus V4l2CaptureOp::on_arm(holoscan::LifecycleContext& context) noexcept {
   return guards_.run<holoscan::LifecycleStage::kArm>([this, &context]() noexcept {
     // kArm is not a choice. Core admits notification_sender() at kArm and nowhere else, and
@@ -558,6 +607,15 @@ holoscan::LifecycleStatus V4l2CaptureOp::on_start(holoscan::LifecycleContext&) n
     // suffix might skip would leave the tracker holding a pre-restart sequence and report the
     // driver's fresh zero as a regression.
     sequence_.reset();
+    // The health counts describe the stream the tracker follows, so a new stream is a new epoch.
+    // The first stream keeps epoch zero; every later one tells a consumer the counts it sees fall
+    // were reset on purpose. Stall expiries the previous reader counted belong to that stream.
+    if (streamed_) {
+      health_monitor_.restart();
+    }
+    streamed_ = true;
+    pending_timeouts_.store(0U, std::memory_order_release);
+    frame_dequeued_.store(false, std::memory_order_release);
     // The regression count belongs to the tracker it throttles, so it is cleared with it. Carrying
     // it across would leave the new stream's first regression mid-interval and silence it.
     sequence_regressions_ = 0U;
@@ -666,15 +724,18 @@ holoscan::LifecycleStatus V4l2CaptureOp::device_failure(std::string_view stage) 
   return holoscan::LifecycleStatus::kFatalFailure;
 }
 
-void V4l2CaptureOp::ensure_clock_bound(holoscan::ExecutionContext& context) noexcept {
-  if (clock_.settled()) {
+void V4l2CaptureOp::ensure_clock_bound(const holoscan::ClockRef& reference) noexcept {
+  // A settled estimate is reused only for the clock it measured. kWarmUp resolves the owning
+  // Graph's default, which an embedded Graph may bind to a clock other than the activation clock
+  // compute() passes, and publishing in that domain would silently move every capture time.
+  if (clock_.settled() && clock_.domain() == reference.id()) {
     return;
   }
-  const holoscan::ClockRef reference = context.clock();
+  // Bound before the validity check so an invalid reference also discards a stale estimate.
+  clock_.bind(reference);
   if (!reference.id().valid()) {
     return;
   }
-  clock_.bind(reference);
   // V4L2 stamps buffers on CLOCK_MONOTONIC, which is a real clock and not the graph's. A handful of
   // paired reads removes a fixed bias from every subsequent frame.
   //
@@ -703,11 +764,11 @@ void V4l2CaptureOp::ensure_clock_bound(holoscan::ExecutionContext& context) noex
     clock_prime_failures_ = 0U;
     return;
   }
-  // Core classifies kRetryableFailure but does not retry a stage, and this helper is not a stage: it
-  // runs from every activation until the discipline settles, so the retry is already here and the
-  // complaint is what needs bounding. Reporting the first failure always, and one in every
-  // kClockPrimeComplaintInterval after it, keeps a device that never brackets cleanly from logging
-  // once per frame while still leaving the condition visible for as long as it lasts.
+  // Core classifies kRetryableFailure but does not retry a stage, so kWarmUp makes one attempt and
+  // compute() repeats it from every activation until the discipline settles. The retry is already
+  // here, and the complaint is what needs bounding. Reporting the first failure always, and one in
+  // every kClockPrimeComplaintInterval after it, keeps a device that never brackets cleanly from
+  // logging once per frame while still leaving the condition visible for as long as it lasts.
   ++clock_prime_failures_;
   if (clock_prime_failures_ % kClockPrimeComplaintInterval == 1U) {
     log_clock_unsettled(primed, clock_prime_failures_);
@@ -718,6 +779,13 @@ void V4l2CaptureOp::reader_loop(const std::stop_token& stop_token) noexcept {
   // Local rather than a member because it counts one stream's failures and the thread is created
   // fresh at every kStart, so the count starts over exactly when the stream does.
   std::uint32_t wait_failures = 0U;
+  // Local for the same reason: a stall belongs to one stream, and the first frame of the next one
+  // is bring-up rather than recovery.
+  // The requested rate is a floor rather than the timeout's only input, because a UVC camera with
+  // exposure auto-priority slows in low light: 30 fps falling to 7.5 would otherwise count a
+  // timeout on every frame. The bounded period limits the timeout to about 400 ms at 30 fps.
+  const auto requested_period_ns = static_cast<std::int64_t>(1e9 / fps_);
+  acquisition_health::PollStallTimer stall{requested_period_ns};
   // The interlock below is waited on rather than polled, and a wait on an atomic ends only when the
   // value it was given changes. A stop request does not change it, so without this a stop arriving
   // while the interlock is raised would park this thread for good and kStop's join would never
@@ -743,8 +811,13 @@ void V4l2CaptureOp::reader_loop(const std::stop_token& stop_token) noexcept {
       pending_.wait(true, std::memory_order_acquire);
       continue;
     }
+    if (frame_dequeued_.exchange(false, std::memory_order_acq_rel)) {
+      stall.acquired();
+    }
+    const auto poll_start_ns = acquisition_health::steady_now_ns();
     const v4l2::Wait wait =
         device_handle_->wait_readable(static_cast<int>(kReaderPollTimeout.count()));
+    const auto poll_duration_ns = acquisition_health::steady_now_ns() - poll_start_ns;
     if (wait.readiness == v4l2::Readiness::kFailed) {
       ++wait_failures;
       if (wait_failures % kDeviceFailureComplaintInterval == 1U) {
@@ -769,12 +842,17 @@ void V4l2CaptureOp::reader_loop(const std::stop_token& stop_token) noexcept {
       std::this_thread::sleep_for(kReaderPollTimeout);
       continue;
     }
-    if (wait.readiness != v4l2::Readiness::kReadable) {
+    // Only poll time is device-wait evidence. A readiness notification alone does not end
+    // the interval: compute must confirm a dequeued frame before the reader resets it.
+    const auto expired = stall.waited(poll_duration_ns);
+    if (expired != 0U) {
+      pending_timeouts_.fetch_add(expired, std::memory_order_release);
+    }
+    if (wait.readiness == v4l2::Readiness::kReadable) {
+      wait_failures = 0U;
+    } else if (expired == 0U) {
       continue;
     }
-    // Cleared on the first wait that succeeds, so a run of failures the device recovers from is
-    // reported again if it returns, rather than being throttled against a stale count.
-    wait_failures = 0U;
     pending_.store(true, std::memory_order_release);
     if (!post_until_accepted(stop_token)) {
       return;
@@ -823,13 +901,9 @@ bool V4l2CaptureOp::post_until_accepted(const std::stop_token& stop_token) noexc
 
 holoscan::expected<void, holoscan::Error> V4l2CaptureOp::compute(
     holoscan::ExecutionContext& context) {
-  // This belongs in kWarmUp, which exists precisely so settling finishes before the operator
-  // becomes activatable. It runs here because a lifecycle stage cannot reach a clock:
-  // LifecycleContext::resolve_clock has a resolver slot that the runtime lifecycle executor never
-  // installs, so it fails for every caller. ExecutionContext::clock() is populated, so the first
-  // activation is the earliest point a real clock is reachable. Move this into on_warm_up once the
-  // resolver is wired; nothing else about the operator changes.
-  ensure_clock_bound(context);
+  // Returns at once when on_warm_up settled the discipline against this same clock. A prime kWarmUp
+  // could not settle, or one it settled against another Graph's clock, is redone here.
+  ensure_clock_bound(context.clock());
 
   // Asked before the dequeue, because a device the reader has given up on has nothing to dequeue
   // and the failure is the answer. Taken rather than read, so the cause is reported once: this
@@ -840,8 +914,14 @@ holoscan::expected<void, holoscan::Error> V4l2CaptureOp::compute(
     return holoscan::make_unexpected(holoscan::Error{holoscan::ErrorCode::kFailure});
   }
 
+  for (std::uint64_t expired = pending_timeouts_.exchange(0U, std::memory_order_acq_rel);
+       expired != 0U; --expired) {
+    health_monitor_.record_timeout();
+  }
+
   const v4l2::Dequeued dequeued = device_handle_->dequeue();
   const std::optional<v4l2::Frame>& captured = dequeued.frame;
+  frame_dequeued_.store(captured.has_value(), std::memory_order_release);
   pending_.store(false, std::memory_order_release);
   // The reader waits on the interlock rather than polling it, so lowering it is only half of the
   // handshake. Unconditional, because the reader is equally blocked whether or not a buffer was
@@ -867,7 +947,8 @@ holoscan::expected<void, holoscan::Error> V4l2CaptureOp::compute(
       return holoscan::make_unexpected(holoscan::Error{holoscan::ErrorCode::kFailure});
     }
     // A notification without a buffer behind it is possible and harmless; the next completed frame
-    // posts again.
+    // posts again. It is also how a stall reaches this activation, so the record goes out here.
+    static_cast<void>(acquisition_health::publish_if_acquired(health, health_monitor_, sequence_));
     return {};
   }
   // Cleared on the first frame that arrives, so a refusal the driver recovers from is reported
@@ -956,6 +1037,14 @@ holoscan::expected<void, holoscan::Error> V4l2CaptureOp::compute(
 
   const holoscan::expected<void, holoscan::Error> published =
       publish_frame(frame, pixels, width_, height_, frame_id_, options, context.cuda_stream());
+  // The sequence was observed above whether or not publication succeeded, so a frame that could
+  // not be published is a drop rather than a gap in front of the next one.
+  if (published) {
+    health_monitor_.record(observation, options.flags, captured->sequence,
+                           options.capture_time.value_or(holoscan::TimePoint{}));
+  } else {
+    health_monitor_.record_drop(observation);
+  }
   // The buffer must go back to the driver whether or not publication succeeded; a buffer that is
   // never requeued starves the capture pool a few frames later rather than here.
   if (!device_handle_->requeue(captured->index)) {
@@ -973,6 +1062,8 @@ holoscan::expected<void, holoscan::Error> V4l2CaptureOp::compute(
     // would have carried is in the log above.
     return holoscan::make_unexpected(holoscan::Error{holoscan::ErrorCode::kFailure});
   }
+  // After the requeue, so the driver has its buffer back before anything optional runs.
+  static_cast<void>(acquisition_health::publish_if_changed(health, health_monitor_));
   return published;
 }
 

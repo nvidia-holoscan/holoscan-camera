@@ -79,12 +79,14 @@ EGLDisplay create_display() {
 struct Runtime {
   EGLDisplay display{EGL_NO_DISPLAY};
   CUcontext context{};
+  CUdevice device{};
   bool retained{};
   Argus::UniqueObj<Argus::CameraProvider> provider;
   std::mutex configure_mutex;
-  void open() {
+  void open(CUdevice cuda_device) {
     check_cuda(cuInit(0), "cuInit");
-    check_cuda(cuDevicePrimaryCtxRetain(&context, 0), "retain primary CUDA context");
+    check_cuda(cuDevicePrimaryCtxRetain(&context, cuda_device), "retain primary CUDA context");
+    device = cuda_device;
     retained = true;
     display = create_display();
     provider.reset(Argus::CameraProvider::create());
@@ -93,11 +95,11 @@ struct Runtime {
   ~Runtime() {
     provider.reset();
     if (display != EGL_NO_DISPLAY) eglTerminate(display);
-    if (retained) cuDevicePrimaryCtxRelease(0);
+    if (retained) cuDevicePrimaryCtxRelease(device);
   }
 };
 
-std::shared_ptr<Runtime> runtime() {
+std::shared_ptr<Runtime> runtime(CUdevice cuda_device) {
   // Argus requires one CameraProvider per process, even with separate capture sessions.
   // Also serialize last-owner destruction against creation of a replacement provider. Recursive
   // locking covers cleanup if allocating the shared owner or initializing Argus throws here.
@@ -110,8 +112,10 @@ std::shared_ptr<Runtime> runtime() {
       std::lock_guard lock(mutex);
       delete value;
     });
-    result->open();
+    result->open(cuda_device);
     current = result;
+  } else if (result->device != cuda_device) {
+    throw std::invalid_argument("Argus capture is already using a different CUDA device");
   }
   return result;
 }
@@ -157,7 +161,7 @@ class NativeCaptureService final : public CaptureService {
   }
 
   void open() {
-    runtime_ = runtime();
+    runtime_ = runtime(config_.cuda_device);
     std::lock_guard lock(runtime_->configure_mutex);
     ContextScope context(runtime_->context);
     auto* provider = interface<Argus::ICameraProvider>(runtime_->provider.get(), "CameraProvider");

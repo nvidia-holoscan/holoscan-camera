@@ -16,6 +16,9 @@
 #include <strings.h>
 
 #include <algorithm>
+#include <cerrno>
+#include <cstdlib>
+#include <cstring>
 #include <cstdio>
 #include <iostream>
 #include <map>
@@ -27,6 +30,8 @@
 #include <vector>
 
 #include <holoscan/logger/logger.hpp>
+
+#include "sipl_capture_op/scoped_sipl_environment.hpp"
 
 namespace holoscan::camera {
 
@@ -75,13 +80,17 @@ SIPLCaptureService::SIPLCaptureService(const std::string& camera_config,
                                        std::uint32_t capture_queue_depth,
                                        const std::string& nito_base_path,
                                        std::uint32_t timeout_us,
-                                       std::int32_t cuda_device)
+                                       std::int32_t cuda_device,
+                                       std::vector<std::uint16_t> link_masks,
+                                       std::vector<YUV422SensorOverride> yuv422_overrides)
     : camera_config_(camera_config)
     , json_config_(json_config)
     , raw_output_(raw_output)
     , capture_queue_depth_(capture_queue_depth)
     , nito_base_path_(nito_base_path)
     , timeout_us_(timeout_us)
+    , link_masks_(std::move(link_masks))
+    , yuv422_overrides_(std::move(yuv422_overrides))
     , cuda_device_(cuda_device) {
 }
 
@@ -169,6 +178,11 @@ void SIPLCaptureService::list_available_configs(const std::string& json_config) 
     }
 }
 
+// Thread-safety: init_cameras() (via init_nvsipl()) sets process environment variables for the
+// NvSIPL vendor driver using ScopedSiplEnvironment. init_mutex_ only serializes SIPL sessions;
+// callers must not access the process environment (getenv/setenv/putenv/unsetenv) from other
+// threads while this runs. See "Process environment race during SIPL initialization" in
+// SECURITY.md.
 void SIPLCaptureService::init_cameras() {
     std::lock_guard<std::mutex> lock(init_mutex_);
     if (initialized_) {
@@ -182,6 +196,73 @@ void SIPLCaptureService::init_cameras() {
     } catch (...) {
         teardown_initialized_state();
         throw;
+    }
+}
+
+void SIPLCaptureService::discover_sensor_endpoints() {
+    sensor_endpoints_.clear();
+#if SIPL_V2
+    for (const auto& module : sc::get_modules(sipl_config_)) {
+        const bool hsb_transport = sc::is_coe_module(module);
+        const auto add_sensor = [&](const nvsipl::sensorconfig::CommonSensorConfig& sensor) {
+            if (sensor.vcInfoList.empty()) {
+                throw std::runtime_error("A SIPL sensor has no virtual-channel description");
+            }
+            const auto& channel = sensor.vcInfoList.front();
+            sensor_endpoints_.push_back(SensorEndpoint{
+                .module_name = module.name,
+                .sensor_id = sensor.id,
+                .width = channel.resolution.width,
+                .height = channel.resolution.height,
+                .input_format = static_cast<std::uint32_t>(channel.inputFormat),
+                .pixel_order = channel.cfa,
+                .embedded_top_lines = channel.embeddedTopLines,
+                .embedded_bottom_lines = channel.embeddedBottomLines,
+                .hsb_transport = hsb_transport,
+                .sensor_group_secondary = sensor.sensorGroup > 0U && sensor.deviceIndex != 0U,
+            });
+        };
+        if (const auto* coe =
+                std::get_if<nvsipl::sensorconfig::CoEModule>(&module.moduleType)) {
+            for (const auto& sensor : coe->sensorConfigs) {
+                add_sensor(std::get<nvsipl::sensorconfig::CoECameraSensorConfig>(sensor));
+            }
+        } else if (const auto* gmsl =
+                       std::get_if<nvsipl::sensorconfig::GmslModule>(&module.moduleType)) {
+            for (const auto& sensor : gmsl->sensorConfigs) {
+                std::visit(add_sensor, sensor);
+            }
+        }
+    }
+#else
+    for (const auto& module : sc::get_modules(sipl_config_)) {
+        sensor_endpoints_.push_back(SensorEndpoint{
+            .module_name = sc::get_module_name(module),
+            .sensor_id = sc::get_sensor_id(module),
+            .width = sc::get_resolution_width(module),
+            .height = sc::get_resolution_height(module),
+            .input_format = static_cast<std::uint32_t>(sc::get_input_format(module)),
+            .pixel_order = sc::get_cfa(module),
+            .embedded_top_lines = sc::get_embedded_top_lines(module),
+            .embedded_bottom_lines = sc::get_embedded_bottom_lines(module),
+            .hsb_transport = sc::is_coe_module(module),
+            .sensor_group_secondary = sc::is_sensor_group_secondary(module),
+        });
+    }
+#endif
+    if (sensor_endpoints_.empty()) {
+        throw std::runtime_error("The selected SIPL platform has no camera sensors");
+    }
+    // Give applications a stable camera index independent of module and sensor order in the
+    // platform JSON. NvSIPL sensor IDs are the rig-wide identifiers used by SetPipelineCfg().
+    std::ranges::sort(sensor_endpoints_, {}, &SensorEndpoint::sensor_id);
+    std::set<std::uint32_t> sensor_ids;
+    for (const auto& endpoint : sensor_endpoints_) {
+        if (!sensor_ids.insert(endpoint.sensor_id).second) {
+            throw std::runtime_error(
+                "The selected SIPL platform contains a duplicate sensor id; narrow the GMSL "
+                "link masks");
+        }
     }
 }
 
@@ -237,14 +318,46 @@ void SIPLCaptureService::init_nvsipl() {
         throw std::runtime_error("Camera config '" + camera_config_ + "' not found");
     }
 
+#if SIPL_V2
+    restore_yuv422_formats(sipl_config_, yuv422_overrides_);
+    if (!link_masks_.empty()) {
+        if (link_masks_.size() != sipl_config_.transports.size()) {
+            throw std::invalid_argument(
+                "The GMSL link-mask count must match the selected platform's transport count");
+        }
+        std::vector<std::uint32_t> enable_masks;
+        enable_masks.reserve(link_masks_.size());
+        for (const auto mask : link_masks_) {
+            enable_masks.push_back(to_sipl_enable_mask(mask));
+        }
+        status = sipl_query_->ApplyMask(sipl_config_, enable_masks);
+        if (status != nvsipl::NVSIPL_STATUS_OK) {
+            throw std::runtime_error("Failed to apply GMSL link masks");
+        }
+    }
+    driver_environment_ = std::make_unique<ScopedSiplEnvironment>();
+    for (const auto& [name, value] : make_sipl_driver_environment(sipl_config_, yuv422_overrides_)) {
+        driver_environment_->set(name, value);
+    }
+#else
+    if (!link_masks_.empty() || !yuv422_overrides_.empty()) {
+        throw std::runtime_error("GMSL link masks and YUV422 overrides require SIPL API v2");
+    }
+#endif
+    discover_sensor_endpoints();
+
     // Open the SIPL instance.
     sipl_camera_ = nvsipl::INvSIPLCamera::GetInstance();
     if (!sipl_camera_) {
         throw std::runtime_error("Failed to get NvSIPLCamera instance");
     }
 
+    configure_pipelines();
+}
+
+void SIPLCaptureService::configure_pipelines() {
     // Set the platform config.
-    status = sipl_camera_->SetPlatformCfg(sipl_config_);
+    auto status = sipl_camera_->SetPlatformCfg(sipl_config_);
     if (status != nvsipl::NVSIPL_STATUS_OK) {
         throw std::runtime_error(
             "Failed to set NvSIPLCamera platform config (SIPLStatus=" +
@@ -253,27 +366,33 @@ void SIPLCaptureService::init_nvsipl() {
     }
 
     // Allocate the per-camera state.
-    per_camera_state_.resize(sc::get_modules(sipl_config_).size());
+    per_camera_state_.resize(sensor_endpoints_.size());
 
-    // Set the pipeline configs to capture either RAW or ISP-processed images.
-    nvsipl::NvSIPLPipelineConfiguration sipl_pipeline_config = {
-        .captureOutputRequested = true,
-        .isp0OutputRequested = !raw_output_,
-        .isp1OutputRequested = false,
-        .isp2OutputRequested = false,
-        .disableSubframe = true
-    };
+    // Configure each sensor independently so packed YUV cameras can bypass the ISP in a rig whose
+    // RAW cameras still use ISP output.
     for (uint32_t camera_index = 0; camera_index < per_camera_state_.size(); ++camera_index) {
         auto& camera_state = per_camera_state_[camera_index];
-        status = sipl_camera_->SetPipelineCfg(camera_index, sipl_pipeline_config, camera_state.queues_);
+        const auto& endpoint = sensor_endpoints_[camera_index];
+        camera_state.yuv422_ = endpoint.input_format == NVSIPL_CAP_INPUT_FORMAT_TYPE_YUV422;
+        camera_state.direct_capture_ = raw_output_ || camera_state.yuv422_;
+        const nvsipl::NvSIPLPipelineConfiguration sipl_pipeline_config = {
+            .captureOutputRequested = true,
+            .isp0OutputRequested = !camera_state.direct_capture_,
+            .isp1OutputRequested = false,
+            .isp2OutputRequested = false,
+            .disableSubframe = true
+        };
+        status = sipl_camera_->SetPipelineCfg(
+            endpoint.sensor_id, sipl_pipeline_config, camera_state.queues_);
         if (status != nvsipl::NVSIPL_STATUS_OK) {
             throw std::runtime_error("Failed to set NvSIPLCamera pipeline config");
         }
 
-        if (!raw_output_) {
+        if (!camera_state.direct_capture_) {
             // Use the pipeline interface provider to get the ISP stats interface.
             nvsipl::IInterfaceProvider* interface_provider;
-            status = sipl_camera_->GetPipelineInterfaceProvider(camera_index, interface_provider);
+            status = sipl_camera_->GetPipelineInterfaceProvider(
+                endpoint.sensor_id, interface_provider);
             if (status != nvsipl::NVSIPL_STATUS_OK || !interface_provider) {
                 throw std::runtime_error(
                     "Failed to get NvSIPLCamera pipeline interface provider");
@@ -287,8 +406,8 @@ void SIPLCaptureService::init_nvsipl() {
             }
         }
 
-        camera_state.output_name_ =
-            sc::get_module_name(sc::get_modules(sipl_config_)[camera_index]) + "_" + std::to_string(camera_index);
+        camera_state.output_name_ = endpoint.module_name + "_" +
+                                    std::to_string(endpoint.sensor_id);
     }
 
     // Initialize SIPL
@@ -323,8 +442,7 @@ void SIPLCaptureService::init_nvsci() {
 }
 
 void SIPLCaptureService::fill_camera_info() {
-    const auto& modules = sc::get_modules(sipl_config_);
-    camera_info_.resize(modules.size());
+    camera_info_.resize(sensor_endpoints_.size());
     for (uint32_t camera_index = 0; camera_index < camera_info_.size(); ++camera_index) {
         // Get and reconcile the buffer attributes for the given camera in order to
         // determine the buffer pitch.
@@ -335,9 +453,9 @@ void SIPLCaptureService::fill_camera_info() {
             throw std::runtime_error("Failed to create NvSciBufAttrList");
         }
 
-        const auto& module = modules[camera_index];
+        const auto& endpoint = sensor_endpoints_[camera_index];
         auto status = sipl_camera_->GetImageAttributes(
-            sc::get_sensor_id(module),
+            endpoint.sensor_id,
             nvsipl::INvSIPLClient::ConsumerDesc::OutputType::ICP,
             *(attr_list.get()));
         if (status != nvsipl::NVSIPL_STATUS_OK) {
@@ -367,19 +485,19 @@ void SIPLCaptureService::fill_camera_info() {
         // Fill in the camera information.
         // Supported CoE modules currently use HsbTransport; other CoE
         // transports need their own metadata/timestamp policy.
-        per_camera_state_[camera_index].hsb_transport_ = sc::is_coe_module(module);
+        per_camera_state_[camera_index].hsb_transport_ = endpoint.hsb_transport;
         auto& info = camera_info_[camera_index];
         info.output_name = per_camera_state_[camera_index].output_name_;
         info.offset = 0;
-        info.width = sc::get_resolution_width(module);
-        info.height = sc::get_resolution_height(module);
+        info.width = endpoint.width;
+        info.height = endpoint.height;
         info.bytes_per_line = plane_pitch;
         // Embedded line counts describe status data outside the active image.
-        info.embedded_top_lines = sc::get_embedded_top_lines(module);
-        info.embedded_bottom_lines = sc::get_embedded_bottom_lines(module);
+        info.embedded_top_lines = endpoint.embedded_top_lines;
+        info.embedded_bottom_lines = endpoint.embedded_bottom_lines;
 
         // Pixel format
-        switch (sc::get_input_format(module)) {
+        switch (endpoint.input_format) {
         case NVSIPL_CAP_INPUT_FORMAT_TYPE_RAW10:
 #if !SIPL_V2 || defined(NV_EMBEDDED_L4T)
         case NVSIPL_CAP_INPUT_FORMAT_TYPE_RAW10TP:
@@ -398,12 +516,24 @@ void SIPLCaptureService::fill_camera_info() {
             info.offset = ((info.width * 12U / 8U + 63U) / 64U * 64U)
                           * info.embedded_top_lines;
             break;
+        case NVSIPL_CAP_INPUT_FORMAT_TYPE_YUV422:
+            if (endpoint.pixel_order == NVSIPL_PIXEL_ORDER_UYVY) {
+                info.pixel_format = PixelFormat::kUYVY;
+            } else if (endpoint.pixel_order == NVSIPL_PIXEL_ORDER_YUYV) {
+                info.pixel_format = PixelFormat::kYUYV;
+            } else {
+                throw std::runtime_error("Unsupported packed YUV422 pixel order");
+            }
+            break;
         default:
             throw std::runtime_error("Unsupported input format");
         }
 
         // Bayer order
-        switch (sc::get_cfa(module)) {
+        if (per_camera_state_[camera_index].yuv422_) {
+            continue;
+        }
+        switch (endpoint.pixel_order) {
         case NVSIPL_PIXEL_ORDER_RGGB:
             info.bayer_format = BayerFormat::kRggb;
             break;
@@ -442,8 +572,13 @@ void SIPLCaptureService::allocate_buffers(
     // GpuId is required for ISP output (NV12) so the buffer can be mapped into CUDA.
     // In RAW10 mode (ICP only) the operator uses NvSciBufObjGetConstCpuPtr and never
     // maps the buffer into CUDA, so we skip the GPU attribute setup entirely.
+    const bool yuv_capture =
+        output_type == nvsipl::INvSIPLClient::ConsumerDesc::OutputType::ICP &&
+        per_camera_state_[camera_index].yuv422_;
+    const bool needs_gpu_mapping =
+        yuv_capture || output_type != nvsipl::INvSIPLClient::ConsumerDesc::OutputType::ICP;
     NvSciRmGpuId gpu_id{};
-    if (!raw_output_) {
+    if (needs_gpu_mapping) {
         CUresult cu_init = cuInit(0);
         if (cu_init != CUDA_SUCCESS) {
             const char* err_str = nullptr;
@@ -491,9 +626,10 @@ void SIPLCaptureService::allocate_buffers(
         { NvSciBufImageAttrKey_SurfColorStd,     &surf_color_std,      sizeof(surf_color_std) },
     };
 
-    const std::size_t num_attrs =
-        (output_type == nvsipl::INvSIPLClient::ConsumerDesc::OutputType::ICP)
-            ? 2U   // ICP (RAW) buffers: Types + RequiredPerm only; GpuId not needed (CPU path)
+    const std::size_t num_attrs = yuv_capture
+        ? 3U
+        : (output_type == nvsipl::INvSIPLClient::ConsumerDesc::OutputType::ICP)
+            ? 2U
             : sizeof(attr_kvp) / sizeof(attr_kvp[0]);
     err = NvSciBufAttrListSetAttrs(*(attr_list.get()), attr_kvp, num_attrs);
     if (err != NvSciError_Success) {
@@ -502,7 +638,7 @@ void SIPLCaptureService::allocate_buffers(
     }
 
     // Get the attributes provided by the camera.
-    const auto sensor_id = sc::get_sensor_id(sc::get_modules(sipl_config_)[camera_index]);
+    const auto sensor_id = sensor_endpoints_[camera_index].sensor_id;
     auto status = sipl_camera_->GetImageAttributes(sensor_id, output_type, *(attr_list.get()));
     if (status != nvsipl::NVSIPL_STATUS_OK) {
         throw std::runtime_error("Failed to get image attributes (" +
@@ -541,7 +677,7 @@ void SIPLCaptureService::register_buffers(
     nvsipl::INvSIPLClient::ConsumerDesc::OutputType output_type,
     const std::vector<NvSciBufObj>& bufs) {
 
-    const auto sensor_id = sc::get_sensor_id(sc::get_modules(sipl_config_)[camera_index]);
+    const auto sensor_id = sensor_endpoints_[camera_index].sensor_id;
     auto status = sipl_camera_->RegisterImages(sensor_id, output_type, bufs);
     if (status != nvsipl::NVSIPL_STATUS_OK) {
         throw std::runtime_error("Failed to register images with NvSIPLCamera");
@@ -609,7 +745,7 @@ void SIPLCaptureService::allocate_sync(
         throw std::runtime_error("Failed to create signaler NvSciSyncAttrList");
     }
 
-    const auto sensor_id = sc::get_sensor_id(sc::get_modules(sipl_config_)[camera_index]);
+    const auto sensor_id = sensor_endpoints_[camera_index].sensor_id;
     auto status = sipl_camera_->FillNvSciSyncAttrList(
         sensor_id, output_type, *(signaler_attr_list.get()), nvsipl::SIPL_SIGNALER);
     if (status != nvsipl::NVSIPL_STATUS_OK) {
@@ -647,13 +783,13 @@ void SIPLCaptureService::allocate_sync(
 }
 
 void SIPLCaptureService::register_autocontrol(std::uint32_t camera_index) {
-    const auto& module = sc::get_modules(sipl_config_)[camera_index];
+    const auto& endpoint = sensor_endpoints_[camera_index];
     std::vector<std::uint8_t> blob;
-    if (!load_nito_file(std::string(sc::get_module_name(module)), blob)) {
+    if (!load_nito_file(endpoint.module_name, blob)) {
         throw std::runtime_error("Failed to load NITO file for autocontrol");
     }
 
-    const auto sensor_id = sc::get_sensor_id(module);
+    const auto sensor_id = endpoint.sensor_id;
     auto status = sipl_camera_->RegisterAutoControlPlugin(sensor_id, nvsipl::NV_PLUGIN, nullptr, blob);
     if (status != nvsipl::NVSIPL_STATUS_OK) {
         throw std::runtime_error(
@@ -690,8 +826,14 @@ std::uint32_t SIPLCaptureService::camera_count() {
 void SIPLCaptureService::add_operator_ref() {
     std::lock_guard<std::mutex> lock(ref_mutex_);
     if (operator_ref_count_ == 0) {
-        start_buffers();
-        ensure_streaming_started();
+        try {
+            start_buffers();
+            ensure_streaming_started();
+        } catch (...) {
+            // start_buffers cleans up allocation failures; also unwind a failed SIPL Start.
+            stop_buffers();
+            throw;
+        }
         // Increment AFTER start/ensure so a thrown exception leaves the count at 0
         // and the subsequent remove_operator_ref() is a safe no-op.
         operator_ref_count_ = 1;
@@ -712,9 +854,27 @@ void SIPLCaptureService::remove_operator_ref() {
 
 void SIPLCaptureService::set_frame_ready_callback(
     std::uint32_t camera_index, std::function<void()> callback) {
+    std::lock_guard<std::mutex> ref_lock(ref_mutex_);
+    if (camera_index >= per_camera_state_.size()) {
+        if (!callback) {
+            return;
+        }
+        throw std::out_of_range("Cannot register a callback without initialized camera state");
+    }
     auto& state = per_camera_state_[camera_index];
-    std::lock_guard<std::mutex> lock(*state.frame_ready_mutex_);
+    std::lock_guard<std::mutex> callback_lock(*state.frame_ready_mutex_);
     state.frame_ready_callback_ = std::move(callback);
+    if (state.frame_ready_callback_) {
+        bool frame_waiting;
+        {
+            std::lock_guard<std::mutex> buffer_lock(*state.buffer_mutex_);
+            frame_waiting = state.buffer_raw_ != nullptr || state.buffer_isp_ != nullptr;
+        }
+        // Streaming starts before registration. Do not lose its first notification.
+        if (frame_waiting) {
+            state.frame_ready_callback_();
+        }
+    }
 }
 
 
@@ -734,7 +894,7 @@ void SIPLCaptureService::start_buffers() {
                              camera_state.sci_bufs_icp_);
 
             // Allocate ISP0 output buffers.
-            if (!raw_output_) {
+            if (!camera_state.direct_capture_) {
                 allocate_buffers(camera_index, nvsipl::INvSIPLClient::ConsumerDesc::OutputType::ISP0,
                                  camera_state.sci_bufs_isp0_);
             }
@@ -747,23 +907,22 @@ void SIPLCaptureService::start_buffers() {
             register_buffers(camera_index, nvsipl::INvSIPLClient::ConsumerDesc::OutputType::ICP,
                              camera_state.sci_bufs_icp_);
 
-            if (!raw_output_) {
+            if (!camera_state.direct_capture_) {
                 register_buffers(camera_index, nvsipl::INvSIPLClient::ConsumerDesc::OutputType::ISP0,
                                  camera_state.sci_bufs_isp0_);
             }
         }
 
         // Allocate sync objects and register autocontrol.
-        if (!raw_output_) {
-            for (uint32_t camera_index = 0; camera_index < per_camera_state_.size(); ++camera_index) {
-                auto& camera_state = per_camera_state_[camera_index];
-
+        for (uint32_t camera_index = 0; camera_index < per_camera_state_.size(); ++camera_index) {
+            auto& camera_state = per_camera_state_[camera_index];
+            if (!camera_state.direct_capture_) {
                 allocate_sync(camera_index, nvsipl::INvSIPLClient::ConsumerDesc::OutputType::ISP0,
                               camera_state.sci_sync_isp0_);
 
                 // A synced sensor group shares one autocontrol instance, so only the primary
                 // sensor of the group registers it.
-                if (sc::is_sensor_group_secondary(sc::get_modules(sipl_config_)[camera_index])) {
+                if (sensor_endpoints_[camera_index].sensor_group_secondary) {
                     HOLOSCAN_LOG_DEBUG(
                         "Skipping autocontrol for camera {}: secondary of a sensor group",
                         camera_index);
@@ -846,6 +1005,7 @@ void SIPLCaptureService::stop_buffers() {
         free_buffers(camera_state.sci_bufs_isp0_);
     }
     per_camera_state_.clear();
+    sensor_endpoints_.clear();
 
     // Cleanup NvSciSync/Buf modules.
     if (sci_sync_module_) {
@@ -860,6 +1020,7 @@ void SIPLCaptureService::stop_buffers() {
     // Cleanup NvSIPL state.
     sipl_camera_.reset();
     sipl_query_.reset();
+    driver_environment_.reset();
     camera_info_.clear();
     initialized_ = false;
     buffers_started_ = false;
@@ -903,8 +1064,10 @@ void SIPLCaptureService::forfeit_pending_outputs() {
 void SIPLCaptureService::teardown_initialized_state() {
     teardown_buffer_allocations();
     per_camera_state_.clear();
+    sensor_endpoints_.clear();
     sipl_camera_.reset();
     sipl_query_.reset();
+    driver_environment_.reset();
     camera_info_.clear();
 
     if (sci_sync_module_) {
@@ -932,24 +1095,29 @@ void SIPLCaptureService::ensure_streaming_started() {
     // a consumer that is slower than the camera frame rate and will lead to streaming
     // failures if it runs out of buffers. This means that the compute() method may miss
     // frames and the last known frame is always used.
-    for (auto& camera_state : per_camera_state_) {
-        camera_state.stop_thread_->store(false);
-        if (camera_state.acquire_thread_.joinable()) {
-            camera_state.acquire_thread_.join();
+    try {
+        for (auto& camera_state : per_camera_state_) {
+            camera_state.stop_thread_->store(false);
+            if (camera_state.acquire_thread_.joinable()) {
+                camera_state.acquire_thread_.join();
+            }
+            camera_state.acquire_thread_ = std::thread(
+                &SIPLCaptureService::acquire_buffer_thread_func, this, &camera_state);
         }
-        camera_state.acquire_thread_ = std::thread(
-            &SIPLCaptureService::acquire_buffer_thread_func, this, &camera_state);
-    }
-
-    auto status = sipl_camera_->Start();
-    if (status != nvsipl::NVSIPL_STATUS_OK) {
+        if (sipl_camera_->Start() != nvsipl::NVSIPL_STATUS_OK) {
+            throw std::runtime_error("Failed to start streaming");
+        }
+    } catch (...) {
+        // This also covers thread construction failing after earlier workers started.
         for (auto& camera_state : per_camera_state_) {
             camera_state.stop_thread_->store(true);
+        }
+        for (auto& camera_state : per_camera_state_) {
             if (camera_state.acquire_thread_.joinable()) {
                 camera_state.acquire_thread_.join();
             }
         }
-        throw std::runtime_error("Failed to start streaming");
+        throw;
     }
     streaming_ = true;
 }
@@ -1093,7 +1261,9 @@ SIPLCaptureService::AcquiredFrame SIPLCaptureService::acquire_frame(
     frame.plane_offset      = static_cast<const std::uint64_t*>(img_attrs[10].value);
     frame.plane_color_format = static_cast<const NvSciBufAttrValColorFmt*>(img_attrs[11].value);
 
-    if (raw_output_ && *static_cast<const bool*>(img_attrs[12].value)) {
+    const auto& camera_state_config = per_camera_state_[camera_index];
+    if (camera_state_config.direct_capture_ && !camera_state_config.yuv422_ &&
+        *static_cast<const bool*>(img_attrs[12].value)) {
         const void* cpu{};
         if (NvSciBufObjGetConstCpuPtr(frame.buf_obj, &cpu) != NvSciError_Success ||
             NvSciBufObjFlushCpuCacheRange(frame.buf_obj, 0, frame.buffer_size) != NvSciError_Success) {
@@ -1102,7 +1272,7 @@ SIPLCaptureService::AcquiredFrame SIPLCaptureService::acquire_frame(
     }
 
     // In RAW10 mode the operator reads via NvSciBufObjGetConstCpuPtr; no CUDA mapping needed.
-    if (!raw_output_) {
+    if (!camera_state_config.direct_capture_ || camera_state_config.yuv422_) {
         frame.cuda_ptr = map_buffer_to_cuda(frame.buf_obj, frame.buffer_size);
     }
 
@@ -1296,8 +1466,9 @@ void SIPLCaptureService::acquire_buffer_thread_func(PerCameraState* state) {
         nvsipl::INvSIPLClient::INvSIPLBuffer* buffer_isp = nullptr;
         std::optional<HsbFrameMetadata> hsb_metadata;
 
-        if (raw_output_) {
-            // Wait for a new RAW frame; it is the published payload in this mode.
+        if (state->direct_capture_) {
+            // Wait for a direct capture frame. This is RAW Bayer in raw-output mode or packed
+            // YUV422 for a sensor that performs its own image processing.
             auto status = state->queues_.captureCompletionQueue->Get(buffer_raw, timeout);
             if (status != nvsipl::NVSIPL_STATUS_OK) {
                 if (status == nvsipl::NVSIPL_STATUS_TIMED_OUT) {

@@ -10,7 +10,7 @@ Importing this module needs CuPy.
 - ``Nv12ToRgbOp``: the ISP's NV12 frames (BT.709, full range) -> RGB8 images.
 
 Both take frames in CUDA device memory, SIPLCaptureOp's default ``memory_kind``: a frame in host
-or pinned memory fails the run. They write their output into runtime-pool loans on the
+or pinned memory is rejected when the graph is compiled. They write their output into runtime-pool loans on the
 activation's CUDA stream, and carry each frame's capture time, frame and trace over to the image
 they produce. A frame without a capture time yields an image without one.
 """
@@ -137,9 +137,7 @@ def cuda_activation(context: hs.ExecutionContext, tensor: hs.Tensor) -> Iterator
 
 
 def _require_cuda_frame(tensor: hs.Tensor, operator: str) -> None:
-    # A Python operator cannot declare a memory kind for an Image input (expects_tensor() takes
-    # only Tensor inputs), so graph compilation does not catch a host frame; say what to change
-    # rather than let CuPy's import fail.
+    # Keep the check as a runtime backstop for foreign or relaxed-evidence sources.
     if tensor.device.device_type not in _CUDA_DEVICE_TYPES:
         raise ValueError(
             f"{operator} takes frames in CUDA device memory, not "
@@ -172,6 +170,7 @@ def _image_output_spec(dtype, rank: int) -> hs.tensor.OutputSpec:
         memory_kind=hs.tensor.MemoryKind.CUDA_DEVICE,
         dtype=dtype,
         rank=rank,
+        axis_layout=hs.tensor.TensorAxisLayout.HWC,
         strides=hs.tensor.TensorStridePolicy.CONTIGUOUS_ONLY,
     )
 
@@ -194,11 +193,28 @@ class Raw10UnpackOp(hs.Operator):
     output: hs.Output = hs.Output("output", hs.schema.Image)
 
     max_output_bytes: hs.Param[int] = hs.Param(1, recompile_required=True)
-    bayer_encoding: hs.Param[str] = hs.Param("BAYER_RGGB")
+    bayer_encoding: hs.Param[str] = hs.Param(
+        "BAYER_RGGB",
+        recompile_required=True,
+        allowed=["BAYER_RGGB", "BAYER_BGGR", "BAYER_GRBG", "BAYER_GBRG"],
+    )
 
     def setup(self, spec: hs.OperatorSpec) -> None:
-        spec.input(self.input, queue_depth=1)
-        spec.output(self.output, max_emits_per_compute=1).produces_tensor(
+        spec.input(self.input, queue_depth=1).expects_tensor(
+            hs.tensor.InputSpec(
+                memory_kind=hs.tensor.MemoryKind.CUDA_DEVICE, dtype="uint8", rank=1
+            ),
+            field="data",
+        ).expects_field("encoding", ImageEncoding.CUSTOM)
+        spec.output(self.output, max_emits_per_compute=1).produces_field(
+            "encoding",
+            [
+                ImageEncoding.BAYER_RGGB,
+                ImageEncoding.BAYER_BGGR,
+                ImageEncoding.BAYER_GRBG,
+                ImageEncoding.BAYER_GBRG,
+            ],
+        ).produces_tensor(
             _image_output_spec(_UINT16, 3),
             hs.tensor.parameter_byte_span(
                 _byte_span_parameter(type(self).max_output_bytes)
@@ -290,8 +306,16 @@ class Nv12ToRgbOp(hs.Operator):
     max_output_bytes: hs.Param[int] = hs.Param(1, recompile_required=True)
 
     def setup(self, spec: hs.OperatorSpec) -> None:
-        spec.input(self.input, queue_depth=1)
-        spec.output(self.output, max_emits_per_compute=1).produces_tensor(
+        spec.input(self.input, queue_depth=1).expects_tensor(
+            hs.tensor.InputSpec(
+                memory_kind=hs.tensor.MemoryKind.CUDA_DEVICE, dtype="uint8", rank=1
+            ),
+            field="data",
+        ).expects_field("encoding", ImageEncoding.NV12)
+        spec.output(self.output, max_emits_per_compute=1).produces_field(
+            "encoding",
+            ImageEncoding.RGB8,
+        ).produces_tensor(
             _image_output_spec(_UINT8, 3),
             hs.tensor.parameter_byte_span(
                 _byte_span_parameter(type(self).max_output_bytes)

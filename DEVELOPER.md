@@ -25,7 +25,8 @@ Operator tests live beside the operator they cover, under
 
 ## Holoscan SDK baseline
 
-Choose the SDK source baseline described in [SDK setup](README.md#holoscan-sdk-setup).
+Choose a Holoscan SDK 5.x checkout that meets the
+[Camera build requirements](README.md#building-without-holohub-cli).
 Build and install that checkout before selecting it for Camera development.
 Enter the SDK source directory containing `run`:
 
@@ -54,10 +55,10 @@ Public SDK containers are published in the
 at `nvcr.io/nvidia/clara-holoscan/holoscan`.
 <!-- module-docs:sdk-ga-image -->
 SDK container image reference:
-`nvcr.io/nvidia/clara-holoscan/holoscan:v5.0.0-cuda13`.
+`nvcr.io/nvidia/clara-holoscan/holoscan:v5.1.0-cuda13`.
 <!-- /module-docs:sdk-ga-image -->
-Verify that the selected tag is published and supports your platform in the
-catalog, then select it with `--base-img` or `HOLOSCAN_CLI_BASE_IMAGE`.
+Verify that the selected tag contains a compatible SDK and supports your
+platform, then select it with `--base-img` or `HOLOSCAN_CLI_BASE_IMAGE`.
 If a compatible image is unavailable, use the
 [source-build setup](README.md#using-holoscan-sdk-built-from-source).
 
@@ -79,11 +80,17 @@ After changing the pin, run `./holoscan_camera build-container` to rebuild it.
 Use `HOLOSCAN_CLI_INSTALL_ARGS` for extra pip options or `HOLOSCAN_CLI_SOURCE`
 for a local CLI checkout.
 
-CLI 5 requires Python 3.11 or newer. The wrapper runs it with
-`HOLOSCAN_CLI_PYTHON_BIN`, an active virtual environment, or its own venv
-(`HOLOSCAN_CLI_VENV`, default `~/.local/share/holoscan-cli/venv`, created with
-`python3`); containers use the image's `python3`. It stops with a fix when the
-selected interpreter is older, including a wrapper venv created for an earlier CLI.
+CLI 5 requires Python 3.11 or newer. The wrapper selects the interpreter in this
+order: explicit `HOLOSCAN_CLI_PYTHON_BIN`, `VIRTUAL_ENV/bin/python` for an activated
+standard venv, then `CONDA_PREFIX/bin/python` for an activated Conda or mamba
+environment. Otherwise, it uses its own venv (`HOLOSCAN_CLI_VENV`, default
+`~/.local/share/holoscan-cli/venv`, created with `python3`), or the image's
+`python3` in a container. It stops with a fix when the selected interpreter is
+missing or older than required, including a wrapper venv created for an earlier CLI.
+The selected interpreter is exported as `HOLOSCAN_CLI_PYTHON_BIN` for Python
+sample launchers, and its directory is placed first on `PATH` for subprocesses.
+SDK discovery and the CLI's `PYTHONPATH` setup still apply; activating an
+environment does not isolate its packages from an SDK's Python bindings.
 
 [`pyproject.toml`](pyproject.toml) configures project naming, CUDA, CTest, and
 local SDK build-image names. The wrapper selects its configured default unless
@@ -130,20 +137,26 @@ cmake --build build -j"$(nproc)"
 ctest --test-dir build --output-on-failure -LE gpu
 ```
 
-The project uses C++20 and requires CMake 4.0 with a compatible Holoscan SDK
-5.0 installation containing `holoscan::sensor_io`. See
-[SDK installation troubleshooting](README.md#sdk-installation-troubleshooting)
-if CMake rejects the selected installation.
+See the [Camera build requirements](README.md#building-without-holohub-cli)
+for the compiler, CMake, CUDA, and SDK versions. If CMake rejects the selected
+SDK installation, see
+[SDK installation troubleshooting](README.md#sdk-installation-troubleshooting).
 
 Tests carry the labels `unit` for the operator's gtest suite, `plan` for the
 application's `--validate` graph-compilation checks, and `gpu` for the subset of
 those that need a visible CUDA device. `-LE gpu` is the exclusion for a host
-without one.
+without one. Every test also carries `camera`, so `-L camera` selects the Camera
+tests inside a parent build such as the SDK, and tests that exercise one camera
+stack carry its label: `v4l2`, `sipl`, or `argus`.
 
 With `PKG_holoscan_camera=ON`, `camera.installed_consumer` installs the Camera
 components into a fresh prefix, checks the enabled operator exports, and builds and
 runs a consumer linked only to `holoscan::camera`. Run it with
 `ctest --test-dir build --output-on-failure -L package`.
+When Camera is built inside the SDK, the test uses the SDK's installed-consumer
+helper to build and install prerequisites into a private prefix first. Selecting
+only `camera.installed_consumer` also selects its preparation fixture. Standalone
+Camera tests use the SDK installation selected when Camera was configured.
 
 Operator libraries are shared by default and carry the module `VERSION` and
 `SOVERSION`; configure with `-DBUILD_SHARED_LIBS=OFF` only when a static developer

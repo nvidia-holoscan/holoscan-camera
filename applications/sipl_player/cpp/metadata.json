@@ -15,8 +15,8 @@
             "0.1.0": "Initial implementation, ported from Holoscan Sensor Bridge's sipl_player"
         },
         "holoscan_sdk": {
-            "minimum_required_version": "5.0.0",
-            "tested_versions": ["5.0.0"]
+            "minimum_required_version": "5.1.0",
+            "tested_versions": ["5.1.0"]
         },
         "platforms": ["aarch64"],
         "tags": ["Camera", "CUDA", "SIPL", "Jetson", "Visualization"],

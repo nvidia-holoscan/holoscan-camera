@@ -1,5 +1,10 @@
 # Argus capture operator
 
+The SDK 5.1 `frame` contract promises the immutable configuration's NV12 or
+I420 encoding, uint8 rank-one byte backing, configured placement and a bounded
+runtime pool. Plane layouts describe the pixels; the backing tensor is not an
+HWC pixel array. The metadata output retains its separate schema.
+
 Holoscan SDK 5 source for ISP-backed cameras on Jetson AGX Orin exposed through NVIDIA `libargus`.
 Each operator owns one capture session. Multiple operators share the process's
 Argus camera provider and CUDA primary context.
@@ -145,12 +150,25 @@ allocation happen during the operator lifecycle.
 | --- | --- | --- |
 | `frame` | `holoscan::schema::ImageT` | Rank-1 byte tensor, image dimensions, encoding, explicit plane offsets/strides, coordinate frame, device sequence, exposure and combined gain |
 | `metadata` | `ArgusFrameMetadataT` | Camera/mode/source identity, sequence, source timestamps, exposure, frame duration, analog and ISP gains, AE/AWB status, loss and timeout counters |
+| `health` | `holoscan::schema::AcquisitionHealthT` | Cumulative SDK acquisition health for the current stream: published, lost, dropped, degraded, invalid, regressions, timeouts |
 
 Both ports use the same sequence in `EmitOptions::frame_id`. Calibrated capture
 times, when enabled, also match. Publication across two ports is **not atomic**:
 a full consumer queue may lose a frame or its metadata independently. Match by
 sequence and tolerate missing partners; do not pair samples merely by arrival
 order. The image descriptor carries essential image/settings information itself.
+
+The `health` port publishes only when something changed: once when each stream first
+has something to report, usually the first frame but earlier if an acquired frame is
+dropped first, then after any loss, drop, degraded sample, or stall. A nominal stream
+therefore sends one record. Counts are cumulative and reset when the stream restarts,
+which increments `epoch`. `dropped` counts every acquired frame the operator discarded:
+a capture-queue overflow, a stale frame skipped to publish the newest, an exhausted
+tensor pool, or a full output queue. `lost` counts only gaps in the Argus capture
+sequence. `timeouts` counts each expiry of a non-fatal stall timeout of three frame
+periods at the configured `fps` (at least 100 ms) after the first frame. It is
+separate from `timeout_ms`, which still fails the session. The `metadata` counters
+keep their existing meaning.
 
 ## Configuration
 

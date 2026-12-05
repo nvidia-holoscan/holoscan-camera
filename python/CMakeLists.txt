@@ -76,7 +76,7 @@ set(_camera_install "${HOLOSCAN_PYTHON_INSTALL_DIR}/holoscan_camera")
 # holoscan_camera as holoscan.camera, in the build tree and the install.
 holoscan_install_python_module_metadata(
     MODULE camera
-    REQUIRES "holoscan-core-cu13==5.0.0")
+    REQUIRES "holoscan-core-cu13==5.1.0")
 
 # Operator selection follows the native targets after application/package dependencies
 # have been applied. Enabling Python alone does not enable a capture backend.
@@ -226,7 +226,8 @@ if(HOLOSCAN_BUILD_PYTHON_STUBS AND sipl IN_LIST _camera_operator_facades)
         "from ._sipl import CameraInfo as CameraInfo\n"
         "from ._sipl import PixelFormat as PixelFormat\n"
         "from ._sipl import SIPLCaptureService as SIPLCaptureService\n"
-        "\n__all__ += [\"BayerFormat\", \"CameraInfo\", \"PixelFormat\", \"SIPLCaptureService\"]\n")
+        "from ._sipl import YUV422SensorOverride as YUV422SensorOverride\n"
+        "\n__all__ += [\"BayerFormat\", \"CameraInfo\", \"PixelFormat\", \"SIPLCaptureService\", \"YUV422SensorOverride\"]\n")
 endif()
 
 nanobind_add_module(holoscan_camera_python NB_STATIC STABLE_ABI _camera.cpp)
@@ -284,7 +285,7 @@ endif()
 # Stage an operator family's generated metadata as holoscan_camera.schema.<module>: the
 # SDK-generated dataclass, its stub, and the native conversion adapter. Reusing them keeps the
 # Python metadata schema identical to the native metadata port.
-function(holoscan_camera_stage_metadata schema_target codec_variable)
+function(holoscan_camera_stage_metadata schema_target extension_target)
     get_target_property(_module ${schema_target} HOLOSCAN_FLATBUFFER_PYTHON_MODULE)
     get_target_property(_stub ${schema_target} HOLOSCAN_FLATBUFFER_PYTHON_STUB)
     get_target_property(_codec ${schema_target} HOLOSCAN_FLATBUFFER_PYTHON_CODEC_TARGET)
@@ -304,7 +305,12 @@ function(holoscan_camera_stage_metadata schema_target codec_variable)
         list(APPEND _outputs "${_output}")
     endforeach()
     add_custom_target(${schema_target}-python ALL DEPENDS ${_outputs})
-    add_dependencies(holoscan_camera_python ${schema_target}-python "${_codec}")
+    # Each optional extension owns the metadata it imports. Keep portable
+    # _camera builds independent of both optional families, and expose the same
+    # prerequisites to the SDK's stub-generation helpers.
+    add_dependencies(${extension_target} ${schema_target}-python "${_codec}")
+    set_property(TARGET ${extension_target} APPEND PROPERTY
+        HOLOSCAN_PYTHON_IMPORT_DEPENDENCIES ${schema_target}-python "${_codec}")
     file(RELATIVE_PATH _lib_relative "/${_camera_install}/schema" "/${CMAKE_INSTALL_LIBDIR}")
     set_target_properties("${_codec}" PROPERTIES
         LIBRARY_OUTPUT_DIRECTORY "${_camera_package}/schema"
@@ -313,13 +319,12 @@ function(holoscan_camera_stage_metadata schema_target codec_variable)
         DESTINATION "${_camera_install}/schema" COMPONENT holoscan-camera-python_libs)
     install(TARGETS "${_codec}"
         LIBRARY DESTINATION "${_camera_install}/schema" COMPONENT holoscan-camera-python_libs)
-    set(${codec_variable} "${_codec}" PARENT_SCOPE)
 endfunction()
 if(TARGET holoscan::argus_capture_op)
-    holoscan_camera_stage_metadata(argus_frame_metadata_generated _argus_metadata_codec)
+    holoscan_camera_stage_metadata(argus_frame_metadata_generated holoscan_camera_argus_python)
 endif()
 if(TARGET holoscan::sipl_capture_op)
-    holoscan_camera_stage_metadata(sipl_frame_metadata_generated _sipl_metadata_codec)
+    holoscan_camera_stage_metadata(sipl_frame_metadata_generated holoscan_camera_sipl_python)
 endif()
 if(TARGET holoscan-python)
     add_dependencies(holoscan-python holoscan_camera_python)
@@ -508,7 +513,7 @@ if(HOLOSCAN_CAMERA_BUILD_TESTING)
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_package.py")
     set_tests_properties(python-camera.package PROPERTIES
         ENVIRONMENT "PYTHONPATH=${_camera_python_path};HOLOSCAN_CAMERA_EXPECT_V4L2=$<TARGET_EXISTS:holoscan::v4l2_capture_op>;HOLOSCAN_CAMERA_EXPECT_ARGUS=$<TARGET_EXISTS:holoscan::argus_capture_op>;HOLOSCAN_CAMERA_EXPECT_SIPL=$<TARGET_EXISTS:holoscan::sipl_capture_op>"
-        LABELS "python;unit" TIMEOUT 60)
+        LABELS "camera;python;unit" TIMEOUT 60)
     if(TARGET holoscan::v4l2_capture_op)
         add_test(NAME python-camera.v4l2
             COMMAND "${Python_EXECUTABLE}" -m pytest -q
@@ -517,7 +522,7 @@ if(HOLOSCAN_CAMERA_BUILD_TESTING)
         set_tests_properties(python-camera.v4l2 PROPERTIES
             ENVIRONMENT
                 "PYTHONPATH=${_camera_python_path};HOLOSCAN_CAMERA_PLAN_HELPER=$<TARGET_FILE:v4l2_python_plan>"
-            LABELS "python;v4l2;unit" TIMEOUT 60)
+            LABELS "camera;python;v4l2;unit" TIMEOUT 60)
     endif()
     if(TARGET holoscan::argus_capture_op AND HOLOSCAN_CAMERA_RUN_ARGUS_TESTS)
         add_test(NAME python-camera.argus
@@ -526,7 +531,7 @@ if(HOLOSCAN_CAMERA_BUILD_TESTING)
         set_tests_properties(python-camera.argus PROPERTIES
             ENVIRONMENT
                 "PYTHONPATH=${_camera_python_path};HOLOSCAN_CAMERA_PLAN_HELPER=$<TARGET_FILE:argus_python_plan>"
-            LABELS "python;argus;unit" TIMEOUT 90)
+            LABELS "camera;python;argus;unit" TIMEOUT 90)
     endif()
     if(TARGET holoscan::sipl_capture_op AND HOLOSCAN_CAMERA_RUN_SIPL_TESTS)
         # No camera: a SIPLCaptureService initializes NvSIPL only when asked about its cameras.
@@ -535,7 +540,7 @@ if(HOLOSCAN_CAMERA_BUILD_TESTING)
                 "${_camera_sipl_test_source}/test_sipl.py")
         set_tests_properties(python-camera.sipl PROPERTIES
             ENVIRONMENT "PYTHONPATH=${_camera_python_path}"
-            LABELS "python;sipl;unit" TIMEOUT 120)
+            LABELS "camera;python;sipl;unit" TIMEOUT 120)
         # The converters' CUDA kernels on synthetic frames need a GPU, not a camera, and CuPy,
         # which the provider itself does not. Like the nanobind lookup, a cross build does not
         # run target Python: it skips the test, as does a check that does not finish.
@@ -544,7 +549,10 @@ if(HOLOSCAN_CAMERA_BUILD_TESTING)
             execute_process(COMMAND "${Python_EXECUTABLE}" -c "import cupy"
                 RESULT_VARIABLE _camera_cupy_missing OUTPUT_QUIET ERROR_QUIET TIMEOUT 10)
         endif()
-        if(_camera_cupy_missing)
+        if(_camera_cupy_missing AND HOLOSCAN_CAMERA_REQUIRE_PYTHON_TEST_DEPENDENCIES)
+            message(FATAL_ERROR
+                "python-camera.sipl-converters is required, but CuPy is not importable")
+        elseif(_camera_cupy_missing)
             message(STATUS "Skipping python-camera.sipl-converters: CuPy is not importable")
         else()
             add_test(NAME python-camera.sipl-converters
@@ -553,7 +561,7 @@ if(HOLOSCAN_CAMERA_BUILD_TESTING)
             set_tests_properties(python-camera.sipl-converters PROPERTIES
                 ENVIRONMENT
                     "PYTHONPATH=${_camera_python_path};CUPY_CACHE_DIR=${CMAKE_BINARY_DIR}/cupy_cache"
-                LABELS "python;sipl;unit;gpu" TIMEOUT 180)
+                LABELS "camera;python;sipl;unit;gpu" TIMEOUT 180)
         endif()
     endif()
     # Python applications keep their tests with them: an application lists its directory in
@@ -576,7 +584,7 @@ if(HOLOSCAN_CAMERA_BUILD_TESTING)
                 --ignore-unused-allowlist)
         set_tests_properties(python-camera.stub-surface python-camera.stubtest PROPERTIES
             ENVIRONMENT "PYTHONPATH=${_camera_python_path}"
-            LABELS "python;typing" TIMEOUT 120)
+            LABELS "camera;python;typing" TIMEOUT 120)
         set(_camera_runtime_typing_backends)
         foreach(_backend IN LISTS _camera_operator_bindings)
             if(_backend STREQUAL "v4l2")
@@ -585,7 +593,7 @@ if(HOLOSCAN_CAMERA_BUILD_TESTING)
                         "${_camera_v4l2_source}/v4l2_capture_op.pyi"
                         "${_camera_package}/operators/v4l2_capture_op.pyi")
                 set_tests_properties(python-camera.v4l2-stub-drift PROPERTIES
-                    LABELS "python;v4l2;typing")
+                    LABELS "camera;python;v4l2;typing")
             else()
                 string(TOUPPER "${_backend}" _camera_backend_upper)
                 if(NOT HOLOSCAN_CAMERA_RUN_${_camera_backend_upper}_TESTS)
@@ -599,14 +607,14 @@ if(HOLOSCAN_CAMERA_BUILD_TESTING)
                         --target holoscan-camera-check-${_backend}-stubs)
                 set_tests_properties(python-camera.${_backend}-stub-drift PROPERTIES
                     RUN_SERIAL TRUE ENVIRONMENT "PYTHONPATH=${_camera_python_path}"
-                    LABELS "python;${_backend};typing" TIMEOUT 180)
+                    LABELS "camera;python;${_backend};typing" TIMEOUT 180)
                 add_test(NAME python-camera.${_backend}-stubtest
                     COMMAND "${Python_EXECUTABLE}" -m mypy.stubtest holoscan_camera._${_backend}
                         --allowlist "${CMAKE_CURRENT_SOURCE_DIR}/stubtest_allowlist.txt"
                         --ignore-unused-allowlist)
                 set_tests_properties(python-camera.${_backend}-stubtest PROPERTIES
                     ENVIRONMENT "PYTHONPATH=${_camera_python_path}"
-                    LABELS "python;${_backend};typing" TIMEOUT 120)
+                    LABELS "camera;python;${_backend};typing" TIMEOUT 120)
             endif()
             list(APPEND _camera_runtime_typing_backends "${_backend}")
         endforeach()
@@ -632,7 +640,7 @@ if(HOLOSCAN_CAMERA_BUILD_TESTING)
         set_tests_properties(${_camera_typing_tests} PROPERTIES
             ENVIRONMENT
                 "PYTHONPATH=${_camera_python_path};HOLOSCAN_CAMERA_PYRIGHT=${HOLOSCAN_CAMERA_PYRIGHT_EXECUTABLE}"
-            LABELS "python;typing" TIMEOUT 180)
+            LABELS "camera;python;typing" TIMEOUT 180)
     endif()
 endif()
 

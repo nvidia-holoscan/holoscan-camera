@@ -61,6 +61,8 @@ holoscan_add_python_wheel_component(
     LIBRARY_RUNPATH "$ORIGIN/../../holoscan/lib"
     EXTENSION_RUNPATH "$ORIGIN/../holoscan/lib")
 if(TARGET holoscan::argus_capture_op)
+    get_target_property(_argus_metadata_codec argus_frame_metadata_generated
+        HOLOSCAN_FLATBUFFER_PYTHON_CODEC_TARGET)
     holoscan_add_python_wheel_extension(
         MODULE camera TARGET holoscan_camera_argus_python
         RUNPATH "$ORIGIN/../holoscan/lib")
@@ -69,6 +71,8 @@ if(TARGET holoscan::argus_capture_op)
         DIRECTORY schema RUNPATH "$ORIGIN/../../holoscan/lib")
 endif()
 if(TARGET holoscan::sipl_capture_op)
+    get_target_property(_sipl_metadata_codec sipl_frame_metadata_generated
+        HOLOSCAN_FLATBUFFER_PYTHON_CODEC_TARGET)
     holoscan_add_python_wheel_extension(
         MODULE camera TARGET holoscan_camera_sipl_python
         RUNPATH "$ORIGIN/../holoscan/lib")

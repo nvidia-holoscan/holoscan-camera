@@ -2,8 +2,8 @@
 
 Captures frames from a single SIPL camera via
 [sipl_capture_op](../../operators/sipl_capture_op/README.md) and saves them to disk:
-one `.raw` file per frame (exactly the bytes `SIPLCaptureOp` produced —
-packed 10-bit Bayer for RAW10, or planar Y + interleaved UV for NV12) plus a
+one `.raw` file per frame (packed 10-bit Bayer for RAW10, planar Y + interleaved UV
+for NV12, or packed UYVY/YUYV with row padding removed) plus a
 plain-text `.txt` sidecar carrying enough descriptor fields (dimensions,
 pitch, encoding, Bayer phase, timestamps) to decode the raw bytes without
 out-of-band knowledge. A separate `_sensor.txt` sidecar records the
@@ -75,3 +75,19 @@ metadata's `--privileged`.
 ```bash
 python3 tools/decode_sipl_frame.py /tmp/sipl_frames/frame_00000001.raw --out out.png
 ```
+
+### Packed-YUV frames
+
+UYVY and YUYV frames are saved as tightly packed rows, without Tensor row padding. The sidecar
+records the encoding, width, and height. RAW and NV12 files retain their existing storage layout.
+
+The decoder recognizes `encoding=UYVY` and `encoding=YUYV` in the sidecar and checks the
+file length against the dimensions. Color preview uses OpenCV's BT.601 limited-range
+conversion; it is not a calibrated preview for sensors using a different color matrix or range.
+Use `--mono` to inspect the original luma bytes without color conversion. For an odd image
+width, the saved row includes the complete final two-pixel group; the preview crops its unused
+pixel. The existing RAW10 and NV12 decoding paths are unchanged.
+
+Run decoder tests with `python3 -m unittest tools.test_decode_sipl_frame` after installing
+`numpy` and `opencv-python`. CTest also registers these tests when a Python interpreter is
+available; it reports them as skipped if either Python dependency is missing.

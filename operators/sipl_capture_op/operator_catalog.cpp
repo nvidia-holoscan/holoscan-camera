@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <format>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -26,11 +27,21 @@
 
 namespace holoscan::camera {
 
+// Keep the registry's named choices typed while preserving their wire values.
+enum class SIPLFrameEncoding : std::int32_t {
+  kAuto = -1,
+  kNv12 = schema::ImageEncoding_NV12,
+  kRaw10 = schema::ImageEncoding_CUSTOM,
+  kYuyv = schema::ImageEncoding_YUYV,
+  kUyvy = schema::ImageEncoding_UYVY,
+};
+
 // SIPLCaptureOp's immutable constructor values. Its SIPLCaptureService is not a value: the row
 // takes it as the `service` constructor handle.
 struct SIPLCaptureConfig {
   std::uint32_t camera_index{0};
   MemoryKind memory_kind{MemoryKind::kCudaDevice};
+  SIPLFrameEncoding frame_encoding{SIPLFrameEncoding::kAuto};
 };
 
 // Describe the native constructor configuration without duplicating its defaults.
@@ -38,14 +49,22 @@ struct SIPLCaptureConfig {
 // cpplint parses the enum initializer inside this schema macro as a namespace body.
 // NOLINTBEGIN(whitespace/indent_namespace)
 HOLOSCAN_PARAM_SCHEMA(
-    SIPLCaptureConfig, param_schema("holoscan.camera.SIPLCaptureOp.Constructor", 1),
+    SIPLCaptureConfig, param_schema("holoscan.camera.SIPLCaptureOp.Constructor", 2),
     field<&SIPLCaptureConfig::camera_index>("camera_index")
         .description("Zero-based index of the camera within the service's configuration."),
     field<&SIPLCaptureConfig::memory_kind>("memory_kind")
         .enum_values({param_enum_value("host", MemoryKind::kHost),
                       param_enum_value("pinned", MemoryKind::kPinnedHost),
                       param_enum_value("device", MemoryKind::kCudaDevice)})
-        .description("Output tensor placement; device requires an explicit GPU binding."));
+        .description("Output tensor placement; device requires an explicit GPU binding."),
+    field<&SIPLCaptureConfig::frame_encoding>("frame_encoding")
+        .enum_values({param_enum_value("auto", SIPLFrameEncoding::kAuto),
+                      param_enum_value("nv12", SIPLFrameEncoding::kNv12),
+                      param_enum_value("raw10", SIPLFrameEncoding::kRaw10),
+                      param_enum_value("yuyv", SIPLFrameEncoding::kYuyv),
+                      param_enum_value("uyvy", SIPLFrameEncoding::kUyvy)})
+        .description(
+            "Fixed frame encoding, checked against captured frames; auto admits all formats."));
 // NOLINTEND
 
 namespace {
@@ -69,8 +88,12 @@ struct CaptureThunks final : authoring::ManualOperatorRegistrationThunks<SIPLCap
   static OpaqueOperatorRef add(Graph& graph, std::string_view name,
                                std::shared_ptr<SIPLCaptureService> service,
                                const SIPLCaptureConfig& config) {
-    return make_operator_ref(graph.op<SIPLCaptureOp>(name, std::move(service),
-                                                     config.camera_index, config.memory_kind));
+    return make_operator_ref(graph.op<SIPLCaptureOp>(
+        name, std::move(service), config.camera_index, config.memory_kind,
+        config.frame_encoding == SIPLFrameEncoding::kAuto
+            ? std::nullopt
+            : std::optional{static_cast<schema::ImageEncoding>(
+                  static_cast<std::int32_t>(config.frame_encoding))}));
   }
 
   static expected<OpaqueOperatorRef, Error> add_from_inputs(

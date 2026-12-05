@@ -26,10 +26,10 @@
 //   --timeout-s SEC        Seconds to wait for --frames to complete (default: 60)
 //   -h, --help             Show this help text
 //
-// The raw file contains exactly the bytes produced by SIPLCaptureOp: packed 10-bit
+// The raw file contains the captured pixels: packed 10-bit
 // Bayer for RAW10 sensors (pitch × height bytes), or planar Y + interleaved UV for
-// NV12 sensors.  The sidecar .txt carries enough descriptor fields for a consumer to
-// decode the bytes without any out-of-band knowledge -- RAW10's Bayer phase included,
+// NV12 sensors. Packed UYVY/YUYV frames are saved without row padding. The sidecar .txt carries
+// enough descriptor fields to decode the bytes -- RAW10's Bayer phase included,
 // as bayer_phase, even though SIPLCaptureOp reports ImageEncoding_CUSTOM for that
 // format and the phase is therefore not in the encoding string itself.
 //
@@ -69,6 +69,8 @@
 #include <holoscan/sensor_io/image_metadata.hpp>
 #include <holoscan/sensor_io/sensor_schema_package.hpp>
 #include <holoscan/time/realtime_clock.hpp>
+
+#include "applications/sipl_frame_saver/cpp/frame_bytes.hpp"
 
 #include <sipl_capture_op/sipl_capture_op.hpp>
 #include <sipl_capture_op/sipl_capture_service.hpp>
@@ -146,7 +148,11 @@ class FrameSaverOp final : public holoscan::Operator<FrameSaverParams> {
   holoscan::Input<holoscan::schema::ImageT> input;
 
   void setup(holoscan::OperatorSpec& spec) override {
-    spec.input(input, "input").queue_depth(4U);
+    spec.input(input, "input")
+        .queue_depth(4U)
+        .expects_tensor(holoscan::TensorInputSpec{
+            .representation = {.memory_kind = holoscan::MemoryKind::kHost},
+        });
   }
 
   [[nodiscard]] holoscan::Contract contract() const override {
@@ -198,8 +204,24 @@ class FrameSaverOp final : public holoscan::Operator<FrameSaverParams> {
             holoscan::Error{holoscan::ErrorCode::kFailure,
                             "FrameSaverOp: cannot open " + base + ".raw"});
       }
-      f.write(reinterpret_cast<const char*>(host_data),
-              static_cast<std::streamsize>(nbytes));
+      const bool packed_yuv = desc.encoding == holoscan::schema::ImageEncoding_UYVY ||
+                              desc.encoding == holoscan::schema::ImageEncoding_YUYV;
+      if (packed_yuv) {
+        const auto strides = tensor->strides();
+        const auto row_bytes = 4U * ((static_cast<std::size_t>(desc.width) + 1U) / 2U);
+        if (desc.width <= 0 || desc.height <= 0 || strides.size() != 2U ||
+            strides[0] < static_cast<std::int64_t>(row_bytes) || strides[1] != 1) {
+          return holoscan::make_unexpected(holoscan::Error{
+              holoscan::ErrorCode::kInvalidArgument, "FrameSaverOp: invalid packed-YUV layout"});
+        }
+        sipl_frame_saver::write_packed_rows(f, host_data, desc.height, row_bytes, strides[0]);
+      } else {
+        f.write(reinterpret_cast<const char*>(host_data), static_cast<std::streamsize>(nbytes));
+      }
+      if (!f) {
+        return holoscan::make_unexpected(holoscan::Error{
+            holoscan::ErrorCode::kFailure, "FrameSaverOp: failed to write " + base + ".raw"});
+      }
     }
 
     // Write text metadata sidecar.

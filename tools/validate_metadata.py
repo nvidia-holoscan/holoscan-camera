@@ -25,6 +25,26 @@ def iter_metadata_files(repo_root: Path):
             yield Path(dirpath) / "metadata.json"
 
 
+def _languages(entry):
+    language = entry.get("language", [])
+    return [language] if isinstance(language, str) else language
+
+
+def find_undeclared_languages(repo_root: Path):
+    """Return (operator metadata path, language) pairs absent from the module."""
+    module = json.loads((repo_root / "metadata.json").read_text(encoding="utf-8"))
+    declared = set(_languages(module.get("module", {})))
+    missing = []
+    for path in sorted((repo_root / "operators").glob("*/metadata.json")):
+        operator = json.loads(path.read_text(encoding="utf-8")).get("operator", {})
+        missing.extend(
+            (path.relative_to(repo_root), language)
+            for language in _languages(operator)
+            if language not in declared
+        )
+    return missing
+
+
 def main():
     """Validate every metadata file, returning a nonzero status on failure."""
     try:
@@ -53,6 +73,14 @@ def main():
             print(f"{relative_path}: ok")
         else:
             print(f"{relative_path}: {message}", file=sys.stderr)
+            failed = True
+    if not failed:
+        for operator_path, language in find_undeclared_languages(repo_root):
+            print(
+                f"metadata.json: module.language lacks {language!r}, "
+                f"declared by {operator_path}",
+                file=sys.stderr,
+            )
             failed = True
     return int(failed)
 

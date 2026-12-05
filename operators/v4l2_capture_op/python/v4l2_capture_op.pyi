@@ -31,17 +31,19 @@ class _V4l2CaptureOpParams(TypedDict, total=False):
 
 class _V4l2CaptureOpHandle(_OperatorHandle):
     frame: holoscan.Port
+    health: holoscan.Port
     def __getattr__(self, name: Never) -> Never: ...  # type: ignore[misc, override]
 
 
 class _V4l2CaptureOpType(_OperatorType[_V4l2CaptureOpHandle]):
-    "Registered Operator holoscan.camera.V4l2CaptureOp.\n\nRegistry name: holoscan.camera.V4l2CaptureOp\n\nPorts:\n  frame: Output[holoscan.schema.Image]\n\nParameters:\n  device: str — V4L2 device node path.\n  width: int, range (1, 2147483647) — Even YUYV capture width in pixels.\n  height: int, range (1, 2147483647) — Capture height in pixels.\n  fps: int, range (1, 1000000000) — Requested frames per second.\n  frame_id: str — Image coordinate frame name.\n  memory_kind: Literal['host', 1, 'pinned', 2, 'device', 3], choices host, pinned, device — Output tensor placement; device requires an explicit GPU binding."
+    "Registered Operator holoscan.camera.V4l2CaptureOp.\n\nRegistry name: holoscan.camera.V4l2CaptureOp\n\nPorts:\n  frame: Output[holoscan.schema.Image]\n  health: Output[holoscan.schema.AcquisitionHealth]\n\nParameters:\n  device: str — V4L2 device node path.\n  width: int, range (1, 2147483647) — Even YUYV capture width in pixels.\n  height: int, range (1, 2147483647) — Capture height in pixels.\n  fps: int, range (1, 1000000000) — Requested frames per second.\n  frame_id: str — Image coordinate frame name.\n  memory_kind: Literal['host', 1, 'pinned', 2, 'device', 3], choices host, pinned, device — Output tensor placement; device requires an explicit GPU binding."
     Handle: Final[type[_V4l2CaptureOpHandle]]
     Params: Final[type[_V4l2CaptureOpParams]]
     device: _OperatorParameterInfo
     fps: _OperatorParameterInfo
     frame: _OperatorPortInfo
     frame_id: _OperatorParameterInfo
+    health: _OperatorPortInfo
     height: _OperatorParameterInfo
     memory_kind: _OperatorParameterInfo
     width: _OperatorParameterInfo

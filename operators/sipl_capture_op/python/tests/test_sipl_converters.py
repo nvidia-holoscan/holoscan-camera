@@ -44,7 +44,9 @@ def frame_source(
         published = 0
 
         def setup(self, spec):
-            spec.output(self.output).produces_tensor(
+            spec.output(self.output).produces_field(
+                "encoding", list({descriptor.encoding for descriptor, _ in frames})
+            ).produces_tensor(
                 hs.tensor.OutputSpec(
                     storage="runtime_pool",
                     memory_kind=memory_kind,
@@ -108,7 +110,24 @@ def image_sink(*, retain=False):
         capture_times = []
 
         def setup(self, spec):
-            spec.input(self.input, queue_depth=4)
+            spec.input(self.input, queue_depth=4).expects_tensor(
+                hs.tensor.InputSpec(
+                    memory_kind=hs.tensor.MemoryKind.CUDA_DEVICE,
+                    rank=3,
+                    dtypes=["uint8", "uint16"],
+                    axis_layout=hs.tensor.TensorAxisLayout.HWC,
+                ),
+                field="data",
+            ).expects_field(
+                "encoding",
+                [
+                    ImageEncoding.RGB8,
+                    ImageEncoding.BAYER_RGGB,
+                    ImageEncoding.BAYER_BGGR,
+                    ImageEncoding.BAYER_GRBG,
+                    ImageEncoding.BAYER_GBRG,
+                ],
+            )
 
         def contract(self):
             return hs.Contract().trigger(hs.OnEach(self.input))
@@ -159,7 +178,10 @@ def run(
     sink_op = graph.op(sink, "sink")
     graph.add_flow(source_op.output, converter_op.input)
     graph.add_flow(converter_op.output, sink_op.input, queue_depth=4)
-    options = hs.CompileOptions()
+    options = hs.CompileOptions(
+        missing_tensor_evidence=hs.MissingEvidencePolicy.REJECT,
+        missing_field_evidence=hs.MissingEvidencePolicy.REJECT,
+    )
     for operator_path in device_outputs:
         options.deployment.bind_tensor_output_device(
             operator_path=operator_path,
@@ -244,19 +266,15 @@ def test_converters_reject_frames_outside_cuda_device_memory(converter, memory_k
     descriptor, data, expected = (
         raw10_frame() if converter == "Raw10UnpackOp" else nv12_frame()
     )
-    session = run(
-        frame_source([(descriptor, data)], memory_kind=memory_kind),
-        getattr(converters, converter),
-        {"max_output_bytes": expected.nbytes},
-        image_sink(),
-        device_outputs=("converter",),  # a host output takes no device binding
-    )
-
-    # Key assertion: the run fails, with an error that says what to change.
-    assert session.termination == hs.RunTermination.FAILED
-    summary = session.summary()
-    assert f"{converter} takes frames in CUDA device memory" in summary, summary
-    assert 'memory_kind="device"' in summary, summary
+    # Key assertion: placement is rejected at graph composition/compilation, before a run.
+    with pytest.raises(hs.errors.IncompatibleError, match="memory_kind"):
+        run(
+            frame_source([(descriptor, data)], memory_kind=memory_kind),
+            getattr(converters, converter),
+            {"max_output_bytes": expected.nbytes},
+            image_sink(),
+            device_outputs=("converter",),
+        )
 
 
 def test_raw10_unpack_rejects_a_pitch_narrower_than_the_width():
@@ -269,7 +287,16 @@ def test_raw10_unpack_rejects_a_pitch_narrower_than_the_width():
         sink,
     )
     assert session.termination == hs.RunTermination.FAILED
-    assert "row pitch does not match the width" in session.summary()
+    errors = [
+        diagnostic.detail.error.message
+        for diagnostic in session.diagnostics
+        if diagnostic.token == "RUNTIME_OPERATOR_CALLBACK_FAILED"
+        and diagnostic.detail is not None
+        and diagnostic.detail.operation == hs.diagnostics.DiagnosticOperation.COMPUTE
+    ]
+    assert any("row pitch does not match the width" in message for message in errors), (
+        session.summary()
+    )
 
 
 # --------------------------------------------------------------------------------------------

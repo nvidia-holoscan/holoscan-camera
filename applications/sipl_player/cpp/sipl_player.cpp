@@ -73,6 +73,7 @@
 
 #include <sipl_capture_op/sipl_capture_op.hpp>
 #include <sipl_capture_op/sipl_capture_service.hpp>
+#include "sipl_capture_op/sipl_frame_output.hpp"
 
 #include "raw10_unpack.hpp"  // NOLINT(build/include_subdir)
 
@@ -116,12 +117,16 @@ class Raw10UnpackOp final : public holoscan::Operator<Raw10UnpackParams> {
   void setup(holoscan::OperatorSpec& spec) override {
     spec.input(input, "input")
         .queue_depth(1U)
+        .expects_field(holoscan::schema::ImageFields::encoding,
+                       {holoscan::schema::ImageEncoding_CUSTOM})
         .tensor_field(holoscan::schema::ImageTensorFields::data)
         .expects_tensor(holoscan::TensorInputSpec{
             .representation = {.memory_kind = holoscan::MemoryKind::kCudaDevice,
-                               .dtype = kUInt8},
+                               .dtype = kUInt8,
+                               .rank = 1U},
         });
     spec.output(output, "output")
+        .produces_field(holoscan::schema::ImageFields::encoding, {bayer_encoding_})
         .max_emits_per_compute(1U)
         .tensor_field(holoscan::schema::ImageTensorFields::data)
         .produces_tensor(
@@ -129,7 +134,8 @@ class Raw10UnpackOp final : public holoscan::Operator<Raw10UnpackParams> {
                 .representation = {.memory_kind = holoscan::MemoryKind::kCudaDevice,
                                    .dtype = kUInt16,
                                    .rank = 3U,
-                                   .strides = holoscan::TensorStridePolicy::kContiguousOnly},
+                                   .strides = holoscan::TensorStridePolicy::kContiguousOnly,
+                                   .axis_layout = holoscan::TensorAxisLayout::kHWC},
                 .storage = holoscan::TensorOutputStorage::kRuntimePool,
             },
             holoscan::parameter_byte_span(
@@ -501,6 +507,13 @@ holoscan::ExecutionPlan compile_player(holoscan::Graph& graph,  // NOLINT(runtim
          .device = holoscan::DeviceId{.value = opts.cuda_device}});
   };
 
+  for (const auto& info : infos) {
+    if (info.pixel_format == camera::SIPLCaptureService::PixelFormat::kUYVY ||
+        info.pixel_format == camera::SIPLCaptureService::PixelFormat::kYUYV) {
+      throw std::invalid_argument("sipl_player does not support packed-YUV cameras");
+    }
+  }
+
   // Every edge from a camera is a freshest-frame mailbox: SIPLCaptureOp must never find a full
   // queue, and the display skips to the latest frame when it falls behind.
   const holoscan::ConnectionOptions mailbox{.queue_policy = holoscan::QueuePolicy::kDropOldest,
@@ -613,8 +626,9 @@ holoscan::ExecutionPlan compile_player(holoscan::Graph& graph,  // NOLINT(runtim
       const std::string n = std::to_string(index);
       const holoscan::ConnectionOptions& to_display = layer == 0U ? mailbox : side_layer;
 
-      auto capture = graph.op<camera::SIPLCaptureOp>("camera" + n, service, index,
-                                               holoscan::MemoryKind::kCudaDevice);
+      auto capture = graph.op<camera::SIPLCaptureOp>(
+          "camera" + n, service, index, holoscan::MemoryKind::kCudaDevice,
+          camera::sipl_frame_encoding(info.pixel_format, service->raw_output()));
       bind_device("camera" + n, "frame");
 
       auto sensor_data = graph.op<SIPLCountAndPrintOp>("sensor_data" + n);
@@ -638,6 +652,10 @@ holoscan::ExecutionPlan compile_player(holoscan::Graph& graph,  // NOLINT(runtim
           .generate_alpha = true,
           .alpha_value = 65535U,
       });
+      // RAW10 unpacking emits uint16 mosaics; generating alpha fixes this path to RGBA16.
+      graph.configure(demosaic->output)
+          .produces_field(holoscan::schema::ImageFields::encoding,
+                          {holoscan::schema::ImageEncoding_RGBA16});
       bind_device("demosaic" + n, "output");
 
       graph.add_flow(capture->frame, unpack->input, mailbox);

@@ -64,13 +64,27 @@ class YuyvPreviewOp(hs.Operator):
     height = hs.Param(480)
 
     def setup(self, spec):
-        spec.input(self.image)
-        spec.output(self.frame).produces_tensor(
+        spec.input(self.image).expects_tensor(
+            hs.tensor.InputSpec(
+                alternatives=[
+                    hs.tensor.TensorAlternative(memory_kind=kind, dtype="uint8", rank=2)
+                    for kind in (
+                        hs.tensor.MemoryKind.HOST,
+                        hs.tensor.MemoryKind.PINNED_HOST,
+                    )
+                ],
+            ),
+            field="data",
+        ).expects_field("encoding", ImageEncoding.YUYV)
+        spec.output(self.frame).produces_field(
+            "encoding", ImageEncoding.YUYV
+        ).produces_tensor(
             hs.tensor.OutputSpec(
                 storage="runtime_pool",
                 memory_kind=hs.tensor.MemoryKind.HOST,
                 dtype="uint8",
                 rank=3,
+                axis_layout=hs.tensor.TensorAxisLayout.HWC,
                 transfer=hs.tensor.TensorTransferPolicy(
                     foreign_emit_policy=hs.tensor.InterfaceTensorEmitPolicy.COPY_IF_NEEDED
                 ),

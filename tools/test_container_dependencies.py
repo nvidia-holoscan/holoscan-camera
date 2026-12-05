@@ -3,9 +3,13 @@
 
 """Exercise container dependency selection without Docker, downloads, or a BSP."""
 
+import hashlib
+import io
 import os
 import re
 import subprocess
+import sys
+import tarfile
 import tempfile
 import unittest
 from pathlib import Path
@@ -25,6 +29,23 @@ SIPL_CAPTURE_SOURCE = (
     / "sipl_capture_op"
     / "sipl_capture_op.cpp"
 )
+ARGUS_SERVICE = (
+    Path(__file__).resolve().parents[1]
+    / "operators"
+    / "argus_capture_op"
+    / "argus_capture_service.cpp"
+)
+SECURITY = Path(__file__).resolve().parents[1] / "SECURITY.md"
+SIPL_CHECKSUM = "c08ea0e4e63e8b50220bafcf723d9702f5a15dc9e93dc0bd44485df6c0d7c3ce"
+
+
+def docker_step(marker):
+    instructions = DOCKERFILE.read_text().replace("\\\n", "")
+    return next(
+        match.group(1)
+        for match in re.finditer(r"^RUN (.*)$", instructions, re.MULTILINE)
+        if marker in match.group(1)
+    )
 
 
 class ContainerDependenciesTest(unittest.TestCase):
@@ -63,10 +84,10 @@ class ContainerDependenciesTest(unittest.TestCase):
         self.assertNotIn("INSTALL", result.stdout)
 
     def test_r39_installs_argus_dependencies(self):
-        result = self.run_argus_step("39.2.0")
+        result = self.run_argus_step("39.2.1")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn(
-            "INSTALL /tmp/scripts/install_argus_build_deps.sh 39.2.0", result.stdout
+            "INSTALL /tmp/scripts/install_argus_build_deps.sh 39.2.1", result.stdout
         )
 
     def test_r38_warns_without_overriding_argus_options(self):
@@ -81,33 +102,33 @@ class ContainerDependenciesTest(unittest.TestCase):
         for target in ("APP_holoscan_camera_argus", "OP_argus_capture_op"):
             self.assertNotIn(f"set({target} OFF CACHE BOOL", cmake_lists)
 
-    def run_sipl_step(self, version, curl_status=0):
-        instructions = DOCKERFILE.read_text().replace("\\\n", "")
-        step = next(
-            match.group(1)
-            for match in re.finditer(r"^RUN (.*)$", instructions, re.MULTILINE)
-            if "Jetson_SIPL_API" in match.group(1)
-        )
-        # Shell functions intercept every external command in the SIPL step.
-        # Even a host with an installed SIPL source tree cannot modify it.
-        stubs = """
-curl() { printf 'DOWNLOAD %s\\n' "$*"; return "$CURL_STATUS"; }
-tar() { printf 'EXTRACT %s\\n' "$*"; }
-rm() { :; }
-cd() { :; }
-mkdir() { :; }
-cmake() { :; }
-make() { :; }
-nproc() { printf '1\\n'; }
+    def run_sipl_step(self, version, *, download_status=0, checksum_status=0):
+        # Execute both production RUN instructions. External commands are
+        # intercepted so even a host with SIPL installed remains untouched.
+        stubs = f"""
+curl() {{ printf 'DOWNLOAD %s\\n' "$*"; return {download_status}; }}
+sha256sum() {{ cat >/dev/null; printf 'CHECK\\n'; return {checksum_status}; }}
+tar() {{ printf 'EXTRACT %s\\n' "$*"; }}
+cp() {{ printf 'INSTALL %s\\n' "$*"; }}
+cd() {{ :; }}
+mkdir() {{ :; }}
+cmake() {{ :; }}
+make() {{ :; }}
+nproc() {{ printf '1\\n'; }}
 """
         return subprocess.run(
-            ["bash", "-c", stubs + step],
+            [
+                "sh",
+                "-ec",
+                stubs
+                + docker_step("Only L4T 39.2.1")
+                + "; "
+                + docker_step("Skipping SIPL API download"),
+            ],
             env={
                 **os.environ,
                 "L4T_VERSION": version,
                 "L4T_MAJ_VER": version.split(".", 1)[0],
-                "L4T_MIN_PATCH_VER": version.split(".", 1)[1],
-                "CURL_STATUS": str(curl_status),
             },
             capture_output=True,
             text=True,
@@ -115,30 +136,37 @@ nproc() { printf '1\\n'; }
         )
 
     def test_igx_r38_v4l2_image_needs_no_sipl_download(self):
-        result = self.run_sipl_step("38.5.0", curl_status=22)
+        result = self.run_sipl_step("38.5.0", download_status=22)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("Skipping SIPL API download for L4T 38.5.0", result.stdout)
         self.assertNotIn("DOWNLOAD", result.stdout)
         self.assertNotIn("EXTRACT", result.stdout)
+        self.assertNotIn("INSTALL", result.stdout)
 
-    def test_supported_sipl_bsp_downloads_matching_archive(self):
-        result = self.run_sipl_step("39.2.0")
+    def test_supported_sipl_bsp_verifies_before_install(self):
+        result = self.run_sipl_step("39.2.1")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn(
-            "https://developer.nvidia.com/downloads/embedded/L4T/"
-            "r39_Release_v2.0/release/Jetson_SIPL_API_R39.2.0_aarch64.tbz2",
-            result.stdout,
-        )
-        self.assertIn(
-            "EXTRACT xjf Jetson_SIPL_API_R39.2.0_aarch64.tbz2 -C /", result.stdout
-        )
+        self.assertLess(result.stdout.index("CHECK"), result.stdout.index("EXTRACT"))
+        self.assertLess(result.stdout.index("EXTRACT"), result.stdout.index("INSTALL"))
+        self.assertIn("Jetson_SIPL_API_R39.2.1_aarch64.tbz2", result.stdout)
 
-    def test_supported_sipl_download_failure_still_fails_build(self):
-        result = self.run_sipl_step("39.2.0", curl_status=22)
-        self.assertEqual(result.returncode, 22, result.stderr)
-        self.assertIn("DOWNLOAD", result.stdout)
-        self.assertNotIn("EXTRACT", result.stdout)
-        self.assertNotIn("SIPL API headers installed", result.stdout)
+    def test_unsupported_r39_plus_fails_before_download(self):
+        for version in ("39.2.0", "39.2.2", "40.0.0"):
+            with self.subTest(version=version):
+                result = self.run_sipl_step(version)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("Only L4T 39.2.1 is supported", result.stderr)
+                self.assertNotIn("DOWNLOAD", result.stdout)
+                self.assertNotIn("INSTALL", result.stdout)
+
+    def test_download_or_checksum_failure_stops_before_extraction(self):
+        for failure in ({"download_status": 22}, {"checksum_status": 1}):
+            with self.subTest(failure=failure):
+                result = self.run_sipl_step("39.2.1", **failure)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertNotIn("EXTRACT", result.stdout)
+                self.assertNotIn("INSTALL", result.stdout)
+                self.assertNotIn("SIPL API headers installed", result.stdout)
 
     def test_r38_cmake_defaults_sipl_off_but_preserves_explicit_opt_in(self):
         cmake_lists = self.source_build_cmake_lists()
@@ -350,6 +378,117 @@ nproc() { printf '1\\n'; }
             r"#if SIPL_V2\s*"
             r"frame_dropped = frame_dropped \|\| img_meta\.wasFrameDropped;",
         )
+
+
+class SiplArchiveInstallTest(unittest.TestCase):
+    def test_default_and_checksum_match_the_qualified_baseline(self):
+        source = DOCKERFILE.read_text()
+        self.assertIn("ARG L4T_VERSION=39.2.1", source)
+        self.assertIn(SIPL_CHECKSUM, source)
+        self.assertNotIn("install_sipl_api.sh", source)
+
+    def test_archive_installs_only_sipl_trees_and_cleans_up(self):
+        # Execute the Dockerfile's real checksum, tar, and copy commands against
+        # a fixture. Only the download and optional native build are replaced.
+        for corrupt in (False, True):
+            with self.subTest(corrupt=corrupt), tempfile.TemporaryDirectory() as name:
+                root = Path(name)
+                archive = root / "sipl.tbz2"
+                members = {
+                    "usr/src/jetson_sipl_api/sipl/CMakeLists.txt": "project(sipl)\n",
+                    "usr/share/doc/jetson_sipl_api/license.txt": "license\n",
+                    "etc/unrelated": "excluded\n",
+                }
+                with tarfile.open(archive, "w:bz2") as stream:
+                    for path, content in members.items():
+                        # Include directory entries, like the official tarball.
+                        for parent in reversed(Path(path).parents):
+                            if str(parent) == ".":
+                                continue
+                            info = tarfile.TarInfo(parent.as_posix())
+                            info.type = tarfile.DIRTYPE
+                            info.mode = 0o755
+                            stream.addfile(info)
+                        info = tarfile.TarInfo(path)
+                        payload = content.encode()
+                        info.size = len(payload)
+                        stream.addfile(info, io.BytesIO(payload))
+                digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+                if corrupt:
+                    archive.write_bytes(archive.read_bytes() + b"changed")
+                destination = root / "dest"
+                marker = root / "download-dir"
+                step = docker_step("Skipping SIPL API download")
+                step = step.replace(SIPL_CHECKSUM, digest)
+                step = step.replace(" /usr/src", f" {destination}/usr/src")
+                step = step.replace(" /usr/share/doc", f" {destination}/usr/share/doc")
+                stubs = r"""
+curl() {
+    while [ "$1" != -o ]; do shift; done
+    cp "$FIXTURE" "$2"
+    dirname "$2" > "$MARKER"
+}
+cmake() { :; }
+make() { :; }
+nproc() { printf '1\n'; }
+"""
+                if sys.platform == "darwin":
+                    # macOS ships shasum rather than GNU coreutils sha256sum.
+                    stubs += 'sha256sum() { shasum -a 256 "$@"; }\n'
+                result = subprocess.run(
+                    ["sh", "-c", stubs + step],
+                    env={
+                        **os.environ,
+                        "L4T_VERSION": "39.2.1",
+                        "L4T_MAJ_VER": "39",
+                        "FIXTURE": str(archive),
+                        "MARKER": str(marker),
+                    },
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertFalse(
+                    Path(marker.read_text().strip()).exists(),
+                    f"exit={result.returncode} stdout={result.stdout} stderr={result.stderr}",
+                )
+                if corrupt:
+                    self.assertNotEqual(result.returncode, 0, result.stdout)
+                    self.assertFalse(destination.exists())
+                else:
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    installed = {
+                        path.relative_to(destination).as_posix(): path.read_text()
+                        for path in destination.rglob("*")
+                        if path.is_file()
+                    }
+                    self.assertEqual(
+                        installed,
+                        {
+                            key: value
+                            for key, value in members.items()
+                            if key.startswith("usr/")
+                        },
+                    )
+
+    def test_security_doc_records_pinned_sipl_checksum(self):
+        text = SECURITY.read_text()
+        self.assertIn("L4T 39.2.1", text)
+        self.assertIn("pinned SHA-256", text)
+        self.assertNotIn("install_sipl_api.sh", text)
+
+
+class ArgusCudaDeviceTest(unittest.TestCase):
+    def test_primary_context_uses_configured_device(self):
+        source = ARGUS_SERVICE.read_text()
+        self.assertIn("runtime(config_.cuda_device)", source)
+        self.assertIn(
+            "cuDevicePrimaryCtxRetain(&context, cuda_device)",
+            source,
+        )
+        self.assertIn("cuDevicePrimaryCtxRelease(device)", source)
+        self.assertNotIn("cuDevicePrimaryCtxRetain(&context, 0)", source)
+        self.assertNotIn("cuDevicePrimaryCtxRelease(0)", source)
 
 
 if __name__ == "__main__":

@@ -35,6 +35,7 @@ struct State {
   std::set<std::size_t> borrowed;
   std::vector<holoscan::schema::ImageT> images;
   std::vector<camera::ArgusFrameMetadataT> metadata;
+  std::vector<holoscan::schema::AcquisitionHealthT> health;
   std::vector<bool> degraded;
   std::atomic<unsigned> opens{}, starts{}, stops{}, destroys{}, releases{}, acquires{}, copies{};
   std::atomic<bool> startup_burst_queued{};
@@ -44,6 +45,9 @@ struct State {
   unsigned max_borrowed{};
   bool allocation_failure{}, start_failure{}, capture_failure{}, copy_failure{}, stall{};
   std::chrono::milliseconds consumer_delay{};
+  // Keep capture paused until the health sink observes three timeout expiries.
+  std::uint64_t pause_after{};
+  std::atomic<bool> pause_reported{};
 };
 State* state;
 
@@ -82,6 +86,10 @@ class FakeService final : public camera::argus::CaptureService {
       // The preceding acquire has been queued by the production worker. Stop producing so
       // the test cannot accidentally recover the backlog through fresh capture notifications.
       state->startup_burst_queued = true;
+      std::this_thread::sleep_for(std::chrono::milliseconds(timeout_ms));
+      return std::nullopt;
+    }
+    if (state->pause_after != 0U && sequence_ == state->pause_after && !state->pause_reported) {
       std::this_thread::sleep_for(std::chrono::milliseconds(timeout_ms));
       return std::nullopt;
     }
@@ -143,6 +151,8 @@ class ImageSink final : public holoscan::Operator<> {
     spec.lifecycle().stage(holoscan::LifecycleStage::kStart, &ImageSink::on_start);
     spec.input(input, "input")
         .queue_depth(2U)
+        .expects_field(holoscan::schema::ImageFields::encoding,
+                       {holoscan::schema::ImageEncoding_NV12, holoscan::schema::ImageEncoding_I420})
         .expects_tensor(
             holoscan::TensorInputSpec{.representation = {.memory_kind = holoscan::MemoryKind::kHost,
                                                          .dtype = DLDataType{kDLUInt, 8, 1},
@@ -202,6 +212,28 @@ class MetadataSink final : public holoscan::Operator<> {
   }
 };
 
+class HealthSink final : public holoscan::Operator<> {
+ public:
+  holoscan::Input<holoscan::schema::AcquisitionHealthT> input;
+  void setup(holoscan::OperatorSpec& spec) override { spec.input(input, "input").queue_depth(2U); }
+  holoscan::Contract contract() const override {
+    holoscan::Contract c;
+    c.trigger(holoscan::OnEach{input});
+    return c;
+  }
+  holoscan::expected<void, holoscan::Error> compute(holoscan::ExecutionContext&) override {
+    auto sample = input.receive();
+    if (!sample) return holoscan::make_unexpected(sample.error());
+    std::lock_guard lock(state->mutex);
+    state->health.push_back(sample->data);
+    if (state->pause_after != 0U && sample->data.frame_id == state->pause_after &&
+        sample->data.timeouts >= 3U) {
+      state->pause_reported = true;
+    }
+    return {};
+  }
+};
+
 class ArgusCaptureTest : public ::testing::Test {
  protected:
   State owned_;
@@ -220,9 +252,14 @@ class ArgusCaptureTest : public ::testing::Test {
     auto source = graph.op<camera::ArgusCaptureOp>("camera", config_);
     auto images = graph.op<ImageSink>("images");
     auto metadata = graph.op<MetadataSink>("metadata");
+    auto health = graph.op<HealthSink>("health");
     graph.add_flow(source->frame, images->input);
     graph.add_flow(source->metadata, metadata->input);
-    auto plan = holoscan::compile(graph);
+    graph.add_flow(source->health, health->input);
+    holoscan::CompileOptions options;
+    options.missing_tensor_evidence = holoscan::MissingEvidencePolicy::kReject;
+    options.missing_field_evidence = holoscan::MissingEvidencePolicy::kReject;
+    auto plan = holoscan::compile(graph, std::move(options));
     EXPECT_TRUE(plan.ok()) << plan.json();
     EXPECT_EQ(owned_.opens.load(), 0U) << "graph authoring must not open the camera";
     auto session = holoscan::run_async(plan);
@@ -231,7 +268,9 @@ class ArgusCaptureTest : public ::testing::Test {
     while (session.is_running() && std::chrono::steady_clock::now() < deadline) {
       {
         std::lock_guard lock(owned_.mutex);
-        received = owned_.images.size() >= wanted && owned_.metadata.size() >= wanted;
+        // A nominal stream reports health once, after its first sample.
+        received = owned_.images.size() >= wanted && owned_.metadata.size() >= wanted &&
+                   !owned_.health.empty();
       }
       if (received) break;
       std::this_thread::sleep_for(std::chrono::milliseconds(2));
@@ -326,6 +365,24 @@ TEST_F(ArgusCaptureTest, SlowConsumerDropsFramesWithBoundedNativeOwnership) {
   EXPECT_NE(run(), holoscan::RunTermination::kFailed);
   ASSERT_FALSE(owned_.metadata.empty());
   EXPECT_GT(owned_.metadata.back().queue_drops + owned_.metadata.back().publication_drops, 0U);
+  ASSERT_FALSE(owned_.health.empty());
+  const auto& health = owned_.health.back();
+  EXPECT_GT(health.dropped, 0U);
+  EXPECT_EQ(health.lost, 0U) << "frames the operator discarded are dropped, not lost";
+  EXPECT_EQ(health.regressions, 0U);
+}
+
+TEST_F(ArgusCaptureTest, ReportsAStallAsTimeoutsWithoutFailingTheSession) {
+  owned_.pause_after = 2;
+  EXPECT_NE(run(4), holoscan::RunTermination::kFailed);
+  ASSERT_TRUE(owned_.pause_reported.load()) << "capture must resume only after stall publication";
+  const auto stalled = std::find_if(owned_.health.begin(), owned_.health.end(), [this](const auto& h) {
+    return h.frame_id == owned_.pause_after && h.timeouts >= 3U;
+  });
+  ASSERT_NE(stalled, owned_.health.end());
+  EXPECT_EQ(stalled->lost, 0U) << "a stall leaves the device counter contiguous";
+  EXPECT_EQ(stalled->published + stalled->dropped, owned_.pause_after);
+  EXPECT_GE(owned_.images.size(), 4U) << "capture must recover after the observed stall";
 }
 
 using ArgusBufferCount = ::testing::WithParamInterface<std::uint32_t>;
@@ -345,6 +402,12 @@ TEST_P(ArgusStartupBurstTest, PublishesNewestAndRecyclesStaleBuffersBeforeCopy) 
       << "Known startup drops must be visible on the image sample";
   EXPECT_EQ(owned_.borrowed_at_copy, std::vector<unsigned>{1U});
   EXPECT_EQ(owned_.releases.load(), owned_.startup_burst);
+  ASSERT_FALSE(owned_.health.empty());
+  const auto& health = owned_.health.front();
+  EXPECT_EQ(health.published, 1U);
+  EXPECT_EQ(health.dropped, owned_.startup_burst - 1);
+  EXPECT_EQ(health.lost, 0U);
+  EXPECT_EQ(health.frame_id, owned_.startup_burst);
 }
 
 INSTANTIATE_TEST_SUITE_P(BufferCounts, ArgusStartupBurstTest, ::testing::Values(3U, 6U, 12U, 64U));

@@ -23,8 +23,9 @@ security bulletin when appropriate.
 
 ## Supported Versions
 
-Security fixes are applied to the current `main` branch. Holoscan Camera 1.0.0
-requires Holoscan SDK 5.0.0 or newer, as declared in `metadata.json`.
+Security fixes are applied to the current `main` branch. Holoscan Camera 1.1.0
+requires Holoscan SDK 5.1 or newer for standalone source builds, as declared in
+[`CMakeLists.txt`](CMakeLists.txt). See [SDK setup](README.md#holoscan-sdk-setup).
 
 ## Security Architecture and Context
 
@@ -82,16 +83,52 @@ The principal security boundaries are:
    multi-user host those files can be readable by other local users unless the
    operator chooses a private directory and permissions.
 4. **Build-input substitution:** The image build downloads the Jetson SIPL API
-   archive from `developer.nvidia.com` without a pinned checksum.
+   archive for L4T 39.2.1 from `developer.nvidia.com`. The `Dockerfile` checks
+   its pinned SHA-256 before extraction in a temporary directory and installs
+   only `usr/src/jetson_sipl_api` and `usr/share/doc/jetson_sipl_api`.
    `install_argus_build_deps.sh` checks Argus package hashes against the
    Packages index fetched from the same Jetson apt repository. A compromised
-   download host or index can enter the development image before the camera
-   libraries are compiled.
+   download host can still substitute an Argus package if it also substitutes
+   that index during the build. A SIPL archive that does not match its pin is
+   rejected.
 5. **Capture-buffer lifetime across CUDA and Argus:** SIPL registers NvSIPL
    buffers against CUDA pointers in `pending_outputs_`, and Argus capture links
    `libnvargus_socketclient`, `libnvbufsurface`, and EGL for buffer sharing. A
    use-after-free or size mismatch at that boundary is a memory-safety bug in
    the capture process, not a separate network service.
+6. **Process environment race during SIPL initialization:** The NvSIPL vendor
+   driver reads its configuration from environment variables, so
+   `SIPLCaptureService::init_cameras()` sets them through
+   `ScopedSiplEnvironment` (`setenv`/`unsetenv`) and restores them when the
+   service is torn down. POSIX `setenv` is not safe against concurrent
+   `getenv` calls in other threads of the same process, and glibc can free the
+   old environment string. If application code reads or writes the environment
+   while `init_cameras()` runs, the process can crash or read corrupted data.
+   `init_mutex_` and the single-owner flag in `ScopedSiplEnvironment` only
+   serialize SIPL sessions; they cannot synchronize code outside this module.
+
+### Accepted Risks
+
+The following low-severity findings are accepted as residual risk. Each is
+reviewed against the threat model above and tracked in AIVO as accepted risk
+(2026-11-25).
+
+- **Captured frames in a world-readable default output directory (threat 3).**
+  `sipl_frame_saver` defaults to `/tmp/sipl_frames` and creates it, and its
+  output files, with the process umask. On a multi-user host other local users
+  may read captured frames. Accepted because this is a sample application and
+  `--output-dir` overrides the path. Operators handling sensitive imagery should
+  pass a private directory and set `umask 077` before running it. Relevant code:
+  `applications/sipl_frame_saver/cpp/sipl_frame_saver.cpp` (directory creation
+  and frame writes).
+- **Argus Packages index trusted on first use (threat 4).**
+  `tools/install_argus_build_deps.sh` fetches the Jetson Packages index over
+  HTTPS without a pinned hash and checks each package against that index.
+  Accepted because the download is from an NVIDIA-operated HTTPS endpoint, the
+  individual packages are hash-checked, and the risk applies only at build time.
+  Revisit this decision if the build is used to produce released artifacts
+  without an independent check of the index. Relevant code:
+  `tools/install_argus_build_deps.sh` (index download).
 
 ### Critical Security Assumptions
 
@@ -105,12 +142,18 @@ The principal security boundaries are:
 - Device paths, SIPL JSON, NITO directories, output directories, and environment
   variables such as `SIPL_JSON_CONFIG` are operator configuration, not
   untrusted network input.
+- The host application does not call `getenv`, `setenv`, `putenv`, or
+  `unsetenv` (directly or through other libraries) on any thread while
+  `SIPLCaptureService::init_cameras()` or service teardown is running. The
+  application initializes cameras before starting threads that touch the
+  environment, or otherwise serializes that work itself.
 - CoE or other network-attached cameras named in platform JSON sit on a network
   the operator controls. This module does not encrypt or authenticate that path
   itself.
-- Development-image downloads come from NVIDIA-operated HTTPS endpoints. Argus
-  package bytes match the hash published in the Jetson repository index fetched
-  at build time.
+- Development-image downloads come from NVIDIA-operated HTTPS endpoints. The
+  SIPL API archive for L4T 39.2.1 matches the SHA-256 pinned in the
+  `Dockerfile`. Argus package bytes match the hash published in
+  the Jetson repository index fetched at build time.
 - Secrets are supplied by the deployment environment and are not committed to
   the repository.
 

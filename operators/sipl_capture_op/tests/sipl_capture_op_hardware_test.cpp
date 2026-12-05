@@ -12,6 +12,7 @@
 //                        camera database is extended with the configs defined in that file.
 //   SIPL_CAMERA_INDEX    Zero-based camera index within the rig (default: 0).
 //   SIPL_CUDA_DEVICE     CUDA device index for NvSci buffer import (default: 0).
+//   SIPL_RAW_OUTPUT      Set to 0 to use ISP output for RAW sensors (default: 1).
 //
 // Run with hardware and a built-in config:
 //   SIPL_CAMERA_CONFIG=ov2311_raw ctest -L hardware
@@ -21,6 +22,7 @@
 
 #include <gtest/gtest.h>
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -212,6 +214,7 @@ class SIPLCaptureOpHardwareTest : public ::testing::Test {
   std::string json_config;
   std::uint32_t camera_index{ 0 };
   std::int32_t cuda_device{ 0 };
+  bool raw_output{ true };
 
   void SetUp() override {
     const char* cfg = std::getenv("SIPL_CAMERA_CONFIG");
@@ -230,13 +233,18 @@ class SIPLCaptureOpHardwareTest : public ::testing::Test {
     if (const char* dev = std::getenv("SIPL_CUDA_DEVICE")) {
       cuda_device = static_cast<std::int32_t>(std::atoi(dev));
     }
+    if (const char* raw = std::getenv("SIPL_RAW_OUTPUT")) {
+      raw_output = std::string(raw) != "0";
+    }
   }
+
+  void verify_repeated_arm_restart(holoscan::MemoryKind memory_kind);
 
   [[nodiscard]] std::shared_ptr<mm::SIPLCaptureService> make_service() const {
     return std::make_shared<mm::SIPLCaptureService>(
         camera_config,
         json_config,
-        /*raw_output=*/true,
+        raw_output,
         /*capture_queue_depth=*/4U,
         /*nito_base_path=*/"/var/nvidia/nvcam/settings/sipl",
         mm::SIPLCaptureService::kDefaultTimeoutUs,
@@ -406,4 +414,92 @@ TEST_F(SIPLCaptureOpHardwareTest, OnDiscoverRejectsOutOfRangeCameraIndex) {
   // A valid camera_index would stream indefinitely; a bad one must stop by itself.
   EXPECT_FALSE(still_running)
       << "Session should have stopped after on_discover rejected camera_index " << kBadIndex;
+}
+
+void SIPLCaptureOpHardwareTest::verify_repeated_arm_restart(holoscan::MemoryKind memory_kind) {
+  auto service = make_service();
+  auto results = std::make_shared<SIPLTestResults>();
+  holoscan::Graph graph{"sipl_same_operator_restart"};
+  auto camera = graph.op<mm::SIPLCaptureOp>("camera", service, camera_index, memory_kind);
+  auto frames = graph.op<FrameSinkOp>("frames");
+  frames.set_params(FrameSinkParams{.results = results});
+  auto metadata = graph.op<SensorDataSinkOp>("metadata");
+  metadata.set_params(SensorDataSinkParams{.results = results});
+  graph.add_flow(camera->frame, frames->input);
+  graph.add_flow(camera->sensor_data, metadata->input);
+  graph.set_default_clock(graph.add_clock<holoscan::RealtimeClock>("clock"));
+  graph.lifecycle().allow_external_restart(camera);
+
+  holoscan::CompileOptions options;
+  options.lifecycle_transactions = holoscan::LifecycleTransactionOptions{
+      .max_pending_requests = 8U,
+      .max_pending_transactions = 8U,
+      .max_receipts = 64U,
+      .max_fenced_operators = 16U,
+      .max_candidate_generations = 16U,
+      .max_events = 512U,
+      .max_audit_records = 256U,
+      .max_quiesce_records = 64U,
+      .max_rollback_records = 64U,
+  };
+  if (memory_kind == holoscan::MemoryKind::kCudaDevice) {
+    options.deployment.bind_tensor_output_device(holoscan::TensorOutputDevicePlacement{
+        .operator_path = "camera", .output_port = "frame",
+        .device = holoscan::DeviceId{.value = cuda_device},
+    });
+  }
+  const auto plan = holoscan::compile(graph, std::move(options));
+  ASSERT_TRUE(plan.ok()) << plan.json();
+  holoscan::OperatorRef plan_target{};
+  for (const auto& target : plan.lifecycle_restart_targets()) {
+    if (target.external_control_allowed) plan_target = target.target;
+  }
+  ASSERT_TRUE(plan_target.valid());
+
+  // One RunSession is essential: separate run_async calls create new operator instances.
+  auto session = holoscan::run_async(plan);
+  const auto wait_until = [&](const auto& ready) {
+    const auto deadline = std::chrono::steady_clock::now() + kTimeout;
+    while (session.is_running() && std::chrono::steady_clock::now() < deadline) {
+      if (ready()) return true;
+      std::this_thread::sleep_for(std::chrono::milliseconds{10});
+    }
+    return false;
+  };
+  const auto wait_for_more_frames = [&] {
+    const int expected_frames = results->frames.load() + kFramesToVerify;
+    const int expected_metadata = results->sensor_data_records.load() + kFramesToVerify;
+    return wait_until([&] {
+      return results->frames.load() >= expected_frames &&
+             results->sensor_data_records.load() >= expected_metadata;
+    });
+  };
+  ASSERT_TRUE(wait_for_more_frames());
+  auto target = session.operator_ref(plan_target);
+  ASSERT_TRUE(target) << target.error().message;
+  const std::array targets{*target};
+  const std::array stages{holoscan::LifecycleStage::kArm};
+  auto control = session.lifecycle_control({targets, stages});
+  ASSERT_TRUE(control) << control.error().message;
+  for (int cycle = 0; cycle < 2; ++cycle) {
+    SCOPED_TRACE(cycle);
+    auto receipt = control->request_restart(*target, {.from_stage = holoscan::LifecycleStage::kArm});
+    ASSERT_TRUE(receipt) << receipt.error().message;
+    ASSERT_TRUE(wait_until([&] {
+      auto state = control->inspect(*receipt);
+      return state && state->state == holoscan::LifecycleTransactionState::kPublished;
+    })) << "Restart did not publish a new lifecycle epoch";
+    ASSERT_TRUE(wait_for_more_frames()) << "Restart completed without resuming both outputs";
+  }
+  session.request_stop();
+  session.wait();
+  EXPECT_EQ(results->invalid_capture_times.load(), 0);
+}
+
+TEST_F(SIPLCaptureOpHardwareTest, SameOperatorResumesHostFramesAfterRepeatedArmRestart) {
+  verify_repeated_arm_restart(holoscan::MemoryKind::kHost);
+}
+
+TEST_F(SIPLCaptureOpHardwareTest, SameOperatorResumesDeviceFramesAfterRepeatedArmRestart) {
+  verify_repeated_arm_restart(holoscan::MemoryKind::kCudaDevice);
 }

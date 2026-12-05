@@ -18,14 +18,16 @@
 
 #include <holoscan/core/execution_context.hpp>
 #include <holoscan/core/tensor_output_loan.hpp>
+#include <holoscan/core/tensor_dtype.hpp>
 #include <holoscan/sensor_io/sensor_io.hpp>
 
+#include "acquisition_health/acquisition_health.hpp"
 #include "argus_capture_op/argus_capture_service.hpp"
 // clang-format on
 
 namespace holoscan::camera {
 namespace {
-constexpr DLDataType kByte{kDLUInt, 8, 1};
+constexpr DLDataType kByte = holoscan::dtype::kUInt8;
 constexpr std::uint32_t kMaxCaptureBuffers = 64;
 
 // Worker polling policy: 100 ms trades stop/notification responsiveness for roughly ten
@@ -114,10 +116,25 @@ struct ArgusCaptureOp::Impl {
   holoscan::sensor_io::ClockDiscipline clock;
   holoscan::sensor_io::SequenceTracker sequence;
 
+  // Health is observed by the worker, in device order, because it is the only place every acquired
+  // frame passes through: the queue can drop one before compute() pops anything. `sequence` above
+  // stays as it was, so the metadata port's sequence_gap keeps its meaning.
+  holoscan::sensor_io::SequenceTracker health_sequence;  // Worker only, or while it is stopped.
+  std::mutex health_mutex;                               // Guards health_monitor.
+  holoscan::sensor_io::HealthMonitor health_monitor;
+  bool health_due{};  // Guarded by mutex: a stall was recorded and needs an activation to publish.
+  bool streamed{};
+  bool retry_health{};  // Compute-owned; a pre-submit health rejection needs another attempt.
+
+  void record_drop(const holoscan::sensor_io::SequenceObservation& observation) {
+    std::lock_guard lock(health_mutex);
+    health_monitor.record_drop(observation);
+  }
+
   void notify() {
     {
       std::lock_guard lock(mutex);
-      if (notification_pending || (queue.empty() && !failure)) return;
+      if (notification_pending || (queue.empty() && !failure && !health_due)) return;
       notification_pending = true;
     }
     auto posted = sender.post();
@@ -139,11 +156,24 @@ struct ArgusCaptureOp::Impl {
   void read(const std::stop_token& stop) noexcept {
     try {
       auto last_frame = std::chrono::steady_clock::now();
+      acquisition_health::StallTimer stall{
+          acquisition_health::stall_timeout_ns_for_fps(config.fps)};
       while (!stop.stop_requested()) {
         notify();
         auto next = service->acquire(kAcquirePollTimeoutMs);
         if (!next) {
           ++timeouts;
+          if (const auto expired = stall.expired(acquisition_health::steady_now_ns()); expired) {
+            {
+              std::lock_guard lock(health_mutex);
+              for (std::uint64_t i = 0; i < expired; ++i) health_monitor.record_timeout();
+            }
+            {
+              std::lock_guard lock(mutex);
+              health_due = true;
+            }
+            notify();
+          }
           if (std::chrono::steady_clock::now() - last_frame >=
               std::chrono::milliseconds(config.timeout_ms)) {
             failure_code = holoscan::ErrorCode::kTimeout;
@@ -152,10 +182,17 @@ struct ArgusCaptureOp::Impl {
           continue;
         }
         last_frame = std::chrono::steady_clock::now();
+        // A frame that lands past a timeout no empty acquire reported still ends a stall. The push
+        // below notifies, so the activation it wakes publishes the count.
+        if (const auto uncounted = stall.arrived(acquisition_health::steady_now_ns()); uncounted) {
+          std::lock_guard lock(health_mutex);
+          for (std::uint64_t i = 0; i < uncounted; ++i) health_monitor.record_timeout();
+        }
         if (stop.stop_requested()) {
           service->release(next->slot);
           break;
         }
+        next->health_observation = health_sequence.observe(next->metadata.sequence);
         std::optional<argus::CapturedFrame> dropped;
         {
           std::lock_guard lock(mutex);
@@ -163,6 +200,7 @@ struct ArgusCaptureOp::Impl {
         }
         if (dropped) {
           ++queue_drops;
+          record_drop(dropped->health_observation);
           service->release(dropped->slot);
         }
         notify();
@@ -208,6 +246,7 @@ struct ArgusCaptureOp::Impl {
       }
     }
     notification_pending = false;
+    health_due = false;
     if (first_error) std::rethrow_exception(first_error);
   }
 };
@@ -222,12 +261,17 @@ ArgusCaptureOp::~ArgusCaptureOp() = default;
 
 void ArgusCaptureOp::setup(holoscan::OperatorSpec& spec) {
   spec.output(frame, "frame")
+      .produces_field(
+          holoscan::schema::ImageFields::encoding,
+          {config_.pixel_format == ArgusPixelFormat::kNv12 ? holoscan::schema::ImageEncoding_NV12
+                                                           : holoscan::schema::ImageEncoding_I420})
       .max_emits_per_compute(1U)
       .produces_tensor(holoscan::TensorOutputSpec{
           .representation = {.memory_kind = config_.memory_kind, .dtype = kByte, .rank = 1U},
           .bounds = holoscan::tensor_bounds(frame_bytes_),
           .storage = holoscan::TensorOutputStorage::kRuntimePool});
   spec.output(metadata, "metadata").max_emits_per_compute(1U);
+  spec.output(health, "health").max_emits_per_compute(1U);
   spec.notification_source(frame_ready_, "argus-frame-ready")
       .capacity(1U)
       .sender_reference_capacity(2U);
@@ -279,6 +323,12 @@ holoscan::LifecycleStatus ArgusCaptureOp::on_start(holoscan::LifecycleContext&) 
   return impl_->guards.run<holoscan::LifecycleStage::kStart>([this]() noexcept {
     try {
       impl_->sequence.reset();
+      impl_->health_sequence.reset();
+      // A new stream is a new health epoch; the first one keeps epoch zero.
+      if (impl_->streamed) impl_->health_monitor.restart();
+      impl_->streamed = true;
+      impl_->retry_health = false;
+      impl_->health_due = false;
       impl_->clock.unbind();
       impl_->failure = {};
       impl_->failure_code = holoscan::ErrorCode::kFailure;
@@ -338,12 +388,19 @@ holoscan::LifecycleStatus ArgusCaptureOp::on_release(holoscan::LifecycleContext&
 holoscan::expected<void, holoscan::Error> ArgusCaptureOp::compute(
     holoscan::ExecutionContext& context) {
   std::optional<argus::CapturedFrame> captured;
+  // Diagnostics never fail an activation; see acquisition_health::publish_if_changed.
+  const auto publish_health = [this]() {
+    static_cast<void>(acquisition_health::publish_if_changed(
+        health, impl_->health_monitor, impl_->health_mutex, impl_->retry_health));
+  };
   try {
     std::array<std::size_t, kMaxCaptureBuffers> stale_slots{};
+    std::array<holoscan::sensor_io::SequenceObservation, kMaxCaptureBuffers> stale_observations{};
     std::size_t stale_count = 0;
     {
       std::lock_guard lock(impl_->mutex);
       impl_->notification_pending = false;
+      impl_->health_due = false;
       if (impl_->failure) std::rethrow_exception(impl_->failure);
       captured = impl_->queue.pop();
       if (config_.drop_policy == ArgusDropPolicy::kDropOldest) {
@@ -351,13 +408,20 @@ holoscan::expected<void, holoscan::Error> ArgusCaptureOp::compute(
         // backlog indefinitely. Keep the newest queued frame and recycle the stale native
         // buffers before allocating/copying its pixels. Drop-newest preserves FIFO delivery.
         while (auto newer = impl_->queue.pop()) {
+          stale_observations[stale_count] = captured->health_observation;
           stale_slots[stale_count++] = captured->slot;
           captured = std::move(newer);
         }
       }
     }
-    if (!captured) return {};
+    if (!captured) {
+      // No frame behind the wakeup: a stall the worker recorded is what this activation is for.
+      publish_health();
+      return {};
+    }
+    const auto health_observation = captured->health_observation;
     impl_->queue_drops += stale_count;
+    for (std::size_t i = 0; i < stale_count; ++i) impl_->record_drop(stale_observations[i]);
     std::exception_ptr release_error;
     for (std::size_t i = 0; i < stale_count; ++i) {
       try {
@@ -380,6 +444,8 @@ holoscan::expected<void, holoscan::Error> ArgusCaptureOp::compute(
       impl_->service->release(slot);
       if (dropped_publication(tensor_loan.error().code)) {
         ++impl_->publication_drops;
+        impl_->record_drop(health_observation);
+        publish_health();
         return {};
       }
       return holoscan::make_unexpected(std::move(tensor_loan).error());
@@ -465,14 +531,25 @@ holoscan::expected<void, holoscan::Error> ArgusCaptureOp::compute(
     if (!emitted) {
       if (!dropped_publication(emitted.error().code)) return emitted;
       ++impl_->publication_drops;
+      // Counted as a drop on the same terms as publication_drops, including an indeterminate
+      // publication some branches may have accepted: no consumer can rely on having it.
+      impl_->record_drop(health_observation);
       // Some fan-out branches may have accepted an indeterminate publication. Never retry it.
-      if (emitted.error().code != holoscan::ErrorCode::kPublicationIndeterminate) return {};
+      if (emitted.error().code != holoscan::ErrorCode::kPublicationIndeterminate) {
+        publish_health();
+        return {};
+      }
+    } else {
+      std::lock_guard lock(impl_->health_mutex);
+      impl_->health_monitor.record(health_observation, options.flags, data.sequence,
+                                   options.capture_time.value_or(holoscan::TimePoint{}));
     }
     auto stamped = metadata.emit(data, options);
     if (!stamped) {
       if (!dropped_publication(stamped.error().code)) return stamped;
       ++impl_->publication_drops;
     }
+    publish_health();
     return {};
   } catch (const std::exception& e) {
     if (captured) {

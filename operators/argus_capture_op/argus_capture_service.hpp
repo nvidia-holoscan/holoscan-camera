@@ -12,6 +12,7 @@
 #include <vector>
 
 #include <holoscan/core/tensor_output_loan.hpp>
+#include <holoscan/sensor_io/sequence_tracker.hpp>
 
 #include "argus_capture_op/argus_capture_op.hpp"
 // clang-format on
@@ -21,6 +22,9 @@ namespace holoscan::camera::argus {
 struct CapturedFrame {
   std::size_t slot{};
   ArgusFrameMetadataT metadata;
+  /// What the health tracker reported when the worker acquired this frame. Observed there, in
+  /// device order, because the worker can drop a frame before compute() ever sees it.
+  holoscan::sensor_io::SequenceObservation health_observation{};
 };
 
 /// acquire() returns exclusive buffer ownership until release(). An empty result means timeout;

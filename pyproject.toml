@@ -7,13 +7,13 @@ build-backend = "scikit_build_core.build"
 
 [project]
 name = "holoscan-camera-cu13"
-version = "1.0.0"
+version = "1.1.0"
 description = "Camera capture for Holoscan SDK"
 readme = "python/PACKAGE.md"
 requires-python = ">=3.12"
 license = "Apache-2.0"
 license-files = ["LICENSE", "NOTICE"]
-dependencies = ["holoscan-core-cu13==5.0.0"]
+dependencies = ["holoscan-core-cu13==5.1.0"]
 
 [project.entry-points."holoscan.modules"]
 camera = "holoscan_camera"
@@ -45,6 +45,7 @@ forward-env = [
     "SIPL_JSON_CONFIG",
     "SIPL_CAMERA_INDEX",
     "SIPL_CUDA_DEVICE",
+    "SIPL_RAW_OUTPUT",
 ]
 
 # Local development images produced by the Holoscan SDK source build.

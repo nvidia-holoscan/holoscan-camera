@@ -17,6 +17,7 @@
 #include <sstream>
 #include <streambuf>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <holoscan/python/constructor_handle_capsule.hpp>
@@ -33,6 +34,7 @@ namespace {
 using CameraInfo = SIPLCaptureService::CameraInfo;
 using PixelFormat = SIPLCaptureService::PixelFormat;
 using BayerFormat = SIPLCaptureService::BayerFormat;
+using YUV422Override = YUV422SensorOverride;
 
 // Points std::cout at another buffer for one scope. std::cout is process-wide, so redirections
 // are serialized: overlapping ones would restore each other's buffers out of order.
@@ -61,21 +63,31 @@ bool attach_registered_types(nb::module_& module) {
   const nb::handle info = nb::type<CameraInfo>();
   const nb::handle pixel_format = nb::type<PixelFormat>();
   const nb::handle bayer_format = nb::type<BayerFormat>();
+  const nb::handle yuv422_override = nb::type<YUV422Override>();
   if (!service.is_valid() || !info.is_valid() || !pixel_format.is_valid() ||
-      !bayer_format.is_valid()) {
+      !bayer_format.is_valid() || !yuv422_override.is_valid()) {
     return false;
   }
   module.attr("SIPLCaptureService") = service;
   module.attr("CameraInfo") = info;
   module.attr("PixelFormat") = pixel_format;
   module.attr("BayerFormat") = bayer_format;
+  module.attr("YUV422SensorOverride") = yuv422_override;
   return true;
 }
 
 void define_types(nb::module_& module) {
   nb::enum_<PixelFormat>(module, "PixelFormat")
       .value("RAW_10", PixelFormat::kRaw10)
-      .value("RAW_12", PixelFormat::kRaw12);
+      .value("RAW_12", PixelFormat::kRaw12)
+      .value("UYVY", PixelFormat::kUYVY)
+      .value("YUYV", PixelFormat::kYUYV);
+
+  nb::class_<YUV422Override>(module, "YUV422SensorOverride")
+      .def(nb::init<>())
+      .def_rw("sensor_name", &YUV422Override::sensor_name)
+      .def_rw("pixel_order", &YUV422Override::pixel_order)
+      .def_rw("link_restore_delay_ms", &YUV422Override::link_restore_delay_ms);
 
   // Bayer phase of the RAW frames; the values match holoscan_vision's BayerDemosaicOp
   // bayer_grid_pos.
@@ -96,7 +108,7 @@ void define_types(nb::module_& module) {
       .def_rw("width", &CameraInfo::width, "Frame width in pixels.")
       .def_rw("height", &CameraInfo::height, "Frame height in pixels.")
       .def_rw("bytes_per_line", &CameraInfo::bytes_per_line, "RAW: bytes per sensor row.")
-      .def_rw("pixel_format", &CameraInfo::pixel_format, "RAW sample format.")
+      .def_rw("pixel_format", &CameraInfo::pixel_format, "Sensor input format (RAW10, RAW12, UYVY, or YUYV).")
       .def_rw("bayer_format", &CameraInfo::bayer_format, "Bayer phase of the RAW frames.");
 
   // Constructed through std::make_shared: the service hands out weak references to itself
@@ -108,19 +120,26 @@ void define_types(nb::module_& module) {
       .def(nb::new_([](const std::string& camera_config, const std::string& json_config,
                        bool raw_output, std::uint32_t capture_queue_depth,
                        const std::string& nito_base_path, std::uint32_t timeout_us,
-                       std::int32_t cuda_device) {
+                       std::int32_t cuda_device, std::vector<std::uint16_t> link_masks,
+                       std::vector<YUV422Override> yuv422_overrides) {
              return std::make_shared<SIPLCaptureService>(camera_config, json_config, raw_output,
                                                          capture_queue_depth, nito_base_path,
-                                                         timeout_us, cuda_device);
+                                                         timeout_us, cuda_device,
+                                                         std::move(link_masks),
+                                                         std::move(yuv422_overrides));
            }),
            "camera_config"_a = "", "json_config"_a = "", "raw_output"_a = false,
            "capture_queue_depth"_a = 4U, "nito_base_path"_a = "/var/nvidia/nvcam/settings/sipl",
            "timeout_us"_a = SIPLCaptureService::kDefaultTimeoutUs, "cuda_device"_a = 0,
+           "link_masks"_a = std::vector<std::uint16_t>{},
+           "yuv422_overrides"_a = std::vector<YUV422Override>{},
            "camera_config: configuration name; empty selects the first one found.\n"
            "json_config: vendor JSON platform configuration file, if any.\n"
-           "raw_output: deliver the sensor's RAW frames instead of the ISP's NV12.\n"
+           "raw_output: deliver Bayer sensors' RAW frames instead of ISP NV12; YUV stays native.\n"
            "timeout_us: how long to wait for a camera's next frame before the run fails.\n"
-           "cuda_device: the CUDA device the frames are imported to.")
+           "cuda_device: the CUDA device the frames are imported to.\n"
+           "link_masks: one plain GMSL link bit mask per SIPL transport.\n"
+           "yuv422_overrides: packed-YUV sensor formats to restore after parsing.")
       // Holoscan calls this when the service is passed to SIPLCaptureOp as `service=`. The
       // service is created shared-owned (nb::new_ above), so the operator holds the C++ object,
       // not this Python wrapper.

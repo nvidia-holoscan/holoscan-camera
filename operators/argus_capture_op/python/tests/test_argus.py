@@ -58,7 +58,7 @@ def test_catalog_is_idempotent_and_constructor_is_introspectable():
     assert "Jetson AGX Orin" in ArgusCaptureOp.__doc__
     assert "explicit GPU binding" in ArgusCaptureOp.__doc__
     assert ArgusCaptureOp.parameter_introspection == "constructor_replay"
-    assert set(ArgusCaptureOp.ports) == {"frame", "metadata"}
+    assert set(ArgusCaptureOp.ports) == {"frame", "metadata", "health"}
     assert set(ArgusCaptureOp.parameters) == {
         "camera_index",
         "sensor_mode",

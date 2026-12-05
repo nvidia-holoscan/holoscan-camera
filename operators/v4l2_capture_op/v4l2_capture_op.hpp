@@ -22,8 +22,10 @@
 ///   declines to project at all when the driver did not name its clock.
 /// - It reports what it lost. A sequence gap, a counter that goes backwards, and a short frame
 ///   each mark the published sample degraded, and a driver-marked corrupt frame marks it invalid,
-///   so a consumer can tell a degraded frame from a clean one. The marks are per-sample; no
-///   aggregate dropped-frame count is published.
+///   so a consumer can tell a degraded frame from a clean one. The marks are per-sample; the
+///   counts behind them -- frames lost, dropped, degraded, invalid, counter regressions, and
+///   stalls -- are published on the `health` port as `holoscan::schema::AcquisitionHealthT`,
+///   only when one of them changes.
 ///
 /// Those five behaviours come from `holoscan::sensor_io`, which supplies the state machines
 /// (\ref holoscan::sensor_io::StageGuards, \ref holoscan::sensor_io::ClockDiscipline,
@@ -57,6 +59,8 @@
 #include <holoscan/core/readiness_source.hpp>
 #include <holoscan/core/temporal_contract.hpp>
 #include <holoscan/core/tensor_output_loan.hpp>
+#include <holoscan/core/tensor_dtype.hpp>
+#include <holoscan/sensor_io/diagnostics_schema.hpp>
 #include <holoscan/sensor_io/image_metadata.hpp>
 // Registers ImageT as a legal port payload. Without it, Output<schema::ImageT> below fails the
 // PublishedPayload constraint with a message about an unsatisfied disjunction that names no header.
@@ -74,7 +78,7 @@ class Device;
 /// @note A packed YUYV byte, not a pixel. `ImageEncoding_YUYV` is authoritative for how the bytes
 /// group into pixels, so the Tensor element stays a scalar byte and the grouping is not restated as
 /// a lane count, which the schema rejects for every encoding that names its own organization.
-inline constexpr DLDataType kFrameElementDtype{kDLUInt, 8U, 1U};
+inline constexpr DLDataType kFrameElementDtype = holoscan::dtype::kUInt8;
 
 /// @brief Coordinate frame a camera image is expressed in unless the caller names another.
 inline constexpr std::string_view kDefaultCameraFrameId = "camera_optical_frame";
@@ -152,6 +156,7 @@ class V4l2CaptureOp final : public holoscan::Operator<> {
   holoscan::LifecycleStatus on_configure(holoscan::LifecycleContext&) noexcept;
   holoscan::LifecycleStatus on_discover(holoscan::LifecycleContext&) noexcept;
   holoscan::LifecycleStatus on_allocate(holoscan::LifecycleContext&) noexcept;
+  holoscan::LifecycleStatus on_warm_up(holoscan::LifecycleContext&) noexcept;
   holoscan::LifecycleStatus on_arm(holoscan::LifecycleContext&) noexcept;
   holoscan::LifecycleStatus on_start(holoscan::LifecycleContext&) noexcept;
   holoscan::LifecycleStatus on_stop(holoscan::LifecycleContext&) noexcept;
@@ -181,6 +186,15 @@ class V4l2CaptureOp final : public holoscan::Operator<> {
 
   holoscan::Output<holoscan::schema::ImageT> frame;
 
+  /// @brief Cumulative acquisition health, published the first time each stream has something to
+  /// report and then only when a frame is lost, dropped, degraded, invalid, or the device stalls.
+  /// @note A frame is dropped when it was dequeued and could not be published. A stall is each
+  /// expiry, while no frame arrives, of a timeout of three frame periods (never shorter than
+  /// 100 ms), excluding waits for graph compute. Successful dequeues end the measured interval.
+  /// The previous observed interval sets the next period, clamped to one to four requested frame
+  /// periods. Each full timeout adds one expiry; at 30 fps the timeout never exceeds about 400 ms.
+  holoscan::Output<holoscan::schema::AcquisitionHealthT> health;
+
  private:
   [[nodiscard]] holoscan::LifecycleStatus device_failure(std::string_view stage) noexcept;
 
@@ -192,7 +206,7 @@ class V4l2CaptureOp final : public holoscan::Operator<> {
   /// idempotent so the second path cannot double-release.
   [[nodiscard]] holoscan::LifecycleStatus release_resources() noexcept;
 
-  void ensure_clock_bound(holoscan::ExecutionContext&) noexcept;
+  void ensure_clock_bound(const holoscan::ClockRef& reference) noexcept;
   void reader_loop(const std::stop_token& stop_token) noexcept;
   [[nodiscard]] bool post_until_accepted(const std::stop_token& stop_token) noexcept;
 
@@ -209,6 +223,8 @@ class V4l2CaptureOp final : public holoscan::Operator<> {
   holoscan::NotificationSender sender_;
   std::jthread reader_;
   std::atomic<bool> pending_{};
+  // compute publishes successful dequeue evidence before releasing the reader interlock.
+  std::atomic<bool> frame_dequeued_{};
 
   /// @brief The failure the reader gave up on, or zero when it has not given up.
   /// @note The reader thread holds no activation, so it cannot fail a run by returning. This is the
@@ -238,9 +254,18 @@ class V4l2CaptureOp final : public holoscan::Operator<> {
   /// so this is what keeps a fixed device property from logging once per frame forever.
   std::uint32_t declined_timestamps_{};
 
+  /// @brief Stall-timeout expiries the reader counted that no activation has recorded yet.
+  /// @note The reader measures stalls because it is the only thread awake while no frame arrives,
+  /// and the monitor is owned by compute(), so the count crosses threads through this.
+  std::atomic<std::uint64_t> pending_timeouts_{};
+
+  /// @brief Whether a stream has started before, so the next start begins a new health epoch.
+  bool streamed_{};
+
   holoscan::sensor_io::StageGuards guards_;
   holoscan::sensor_io::ClockDiscipline clock_;
   holoscan::sensor_io::SequenceTracker sequence_;
+  holoscan::sensor_io::HealthMonitor health_monitor_;
 };
 
 }  // namespace holoscan::camera

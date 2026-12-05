@@ -7,7 +7,7 @@ if(NOT TARGET GTest::gtest_main)
     find_package(GTest REQUIRED)
 endif()
 
-add_executable(test_v4l2_capture_op test_v4l2_capture_op.cpp)
+add_executable(test_v4l2_capture_op test_v4l2_capture_op.cpp test_acquisition_health.cpp)
 
 # The operator's own include directory arrives through the linked target, which exports
 # ${PROJECT_SOURCE_DIR}/operators as a build-interface include directory, so the test does not
@@ -24,4 +24,4 @@ include(GoogleTest)
 # Discover at CTest time so linking this target never executes it during the build.
 gtest_discover_tests(test_v4l2_capture_op
     DISCOVERY_MODE PRE_TEST
-    PROPERTIES LABELS "unit")
+    PROPERTIES LABELS "camera;v4l2;unit")

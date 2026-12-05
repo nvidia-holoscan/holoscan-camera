@@ -10,7 +10,13 @@ from importlib import import_module as _import_module
 
 from . import operators as operators
 
-_SIPL_TYPES = {"BayerFormat", "CameraInfo", "PixelFormat", "SIPLCaptureService"}
+_SIPL_TYPES = {
+    "BayerFormat",
+    "CameraInfo",
+    "PixelFormat",
+    "SIPLCaptureService",
+    "YUV422SensorOverride",
+}
 __all__ = ["operators"]
 if "SIPLCaptureOp" in operators.__all__:
     __all__ += sorted(_SIPL_TYPES)

@@ -130,8 +130,12 @@ def test_catalog_is_idempotent_and_constructor_is_introspectable():
     assert operators.SIPLCaptureOp is SIPLCaptureOp
     assert SIPLCaptureOp.name == "holoscan.camera.SIPLCaptureOp"
     assert SIPLCaptureOp.parameter_introspection == "constructor_replay"
-    assert set(SIPLCaptureOp.ports) == {"frame", "sensor_data"}
-    assert set(SIPLCaptureOp.parameters) == {"camera_index", "memory_kind"}
+    assert set(SIPLCaptureOp.ports) == {"frame", "sensor_data", "health"}
+    assert set(SIPLCaptureOp.parameters) == {
+        "camera_index",
+        "memory_kind",
+        "frame_encoding",
+    }
     assert SIPLCaptureOp.required_parameters == {"camera_index"}
     service = SIPLCaptureOp.constructor_handles["service"]
     assert service.type_name == SERVICE_TYPE
@@ -382,3 +386,47 @@ def test_sample_validates_without_opening_a_camera(memory_kind):
         timeout=30,
     )
     assert "SIPL Python graph validation complete" in result.stdout
+
+
+@pytest.mark.parametrize("encoding", ["nv12", "raw10", "yuyv", "uyvy"])
+def test_fixed_encoding_proves_a_matching_python_reader_without_opening_camera(
+    encoding,
+):
+    from holoscan.schema.image import ImageEncoding
+
+    promised = {
+        "nv12": ImageEncoding.NV12,
+        "raw10": ImageEncoding.CUSTOM,
+        "yuyv": ImageEncoding.YUYV,
+        "uyvy": ImageEncoding.UYVY,
+    }[encoding]
+
+    class Reader(FrameSinkOp):
+        def setup(self, spec):
+            spec.input(self.input).expects_field("encoding", promised).expects_tensor(
+                hs.tensor.InputSpec(
+                    memory_kind=hs.tensor.MemoryKind.HOST,
+                    dtype="uint8",
+                    rank=2 if encoding in {"yuyv", "uyvy"} else 1,
+                ),
+                field="data",
+            )
+
+    graph, camera = make_graph(
+        camera_index=0, memory_kind="host", frame_encoding=encoding
+    )
+    reader = graph.op(Reader, "reader")
+    graph.add_flow(camera.frame, reader.input)
+    plan = hs.compile(
+        graph,
+        hs.CompileOptions(
+            missing_tensor_evidence=hs.MissingEvidencePolicy.REJECT,
+            missing_field_evidence=hs.MissingEvidencePolicy.REJECT,
+        ),
+    )
+    assert plan.ok, plan.summary()
+
+
+def test_unsupported_frame_encoding_is_rejected_at_construction():
+    with pytest.raises(hs.errors.HoloscanError, match="frame_encoding"):
+        make_graph(camera_index=0, frame_encoding="rgb8")

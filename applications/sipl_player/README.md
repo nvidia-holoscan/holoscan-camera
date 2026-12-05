@@ -169,3 +169,9 @@ Differences from those versions:
 - `--separate`: the Holoscan Sensor Bridge version ran each camera as a
   separate application. Here all windows belong to one graph, as described
   above.
+
+### Packed-YUV cameras
+
+Packed UYVY/YUYV cameras are not supported by the C++ or Python player yet. Both players reject
+these formats before building the display graph, with or without `--raw`. `--raw` selects the
+Bayer unpack/demosaic path; the other display path expects NV12.

@@ -134,7 +134,7 @@ TEST(SIPLCaptureOpCatalogTest, CaptureDescriptionNeedsNoService) {
   for (const auto& port : described->ports) {
     names.push_back(port.name);
   }
-  EXPECT_EQ(names, (std::vector<std::string>{"frame", "sensor_data"}));
+  EXPECT_EQ(names, (std::vector<std::string>{"frame", "sensor_data", "health"}));
   ASSERT_EQ(described->constructor_handles.size(), 1U);
   EXPECT_EQ(described->constructor_handles[0].name, "service");
   EXPECT_EQ(described->constructor_handles[0].type_name,
@@ -173,6 +173,51 @@ TEST(SIPLCaptureOpCatalogTest, BuildsCaptureFromItsServiceAndAppliesMemoryKind) 
   auto numbered = add_capture(graph, "by_value", test_service(), by_value);
   ASSERT_TRUE(numbered) << numbered.error().message;
   EXPECT_EQ(CaptureHandle::of(numbered->op)->memory_kind(), holoscan::MemoryKind::kPinnedHost);
+}
+
+TEST(SIPLCaptureOpCatalogTest, PreservesNamedAndNumericFrameEncodingChoices) {
+  // Exercise the registry's materializer, which requires a real enum for named choices.
+  const std::array<std::pair<std::string_view, std::int64_t>, 5> choices{{
+      {"auto", -1},
+      {"nv12", holoscan::schema::ImageEncoding_NV12},
+      {"raw10", holoscan::schema::ImageEncoding_CUSTOM},
+      {"yuyv", holoscan::schema::ImageEncoding_YUYV},
+      {"uyvy", holoscan::schema::ImageEncoding_UYVY},
+  }};
+  for (const auto& [name, value] : choices) {
+    SCOPED_TRACE(name);
+    holoscan::Graph graph{"sipl_capture_catalog_frame_encoding"};
+    const std::array<ParameterAssignment, 2> named{{
+        {"camera_index", integer(0)},
+        {"frame_encoding", ParameterValue::from(name)},
+    }};
+    auto by_name = add_capture(graph, "by_name", test_service(), named);
+    ASSERT_TRUE(by_name) << by_name.error().message;
+    const std::array<ParameterAssignment, 2> numbered{{
+        {"camera_index", integer(0)},
+        {"frame_encoding", integer(value)},
+    }};
+    auto by_number = add_capture(graph, "by_number", test_service(), numbered);
+    ASSERT_TRUE(by_number) << by_number.error().message;
+  }
+}
+
+TEST(SIPLCaptureOpCatalogTest, RejectsUnlistedFrameEncodings) {
+  holoscan::Graph graph{"sipl_capture_catalog_invalid_encoding"};
+  for (const auto invalid : {
+           ParameterValue::from(std::string_view{"rgb8"}),
+           integer(-2),
+           integer(holoscan::schema::ImageEncoding_RGB8),
+       }) {
+    const std::array<ParameterAssignment, 2> assignments{{
+        {"camera_index", integer(0)},
+        {"frame_encoding", invalid},
+    }};
+    auto rejected = add_capture(graph, "rejected", test_service(), assignments);
+    ASSERT_FALSE(rejected);
+    EXPECT_NE(rejected.error().message.find("field_name=frame_encoding"), std::string::npos)
+        << rejected.error().message;
+  }
 }
 
 TEST(SIPLCaptureOpCatalogTest, CamerasShareOneServiceThatTheGraphKeepsAlive) {

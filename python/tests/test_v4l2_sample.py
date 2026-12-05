@@ -87,7 +87,9 @@ def image_source():
         frame = hs.Output("frame", Image)
 
         def setup(self, spec):
-            spec.output(self.frame).produces_tensor(
+            spec.output(self.frame).produces_field(
+                "encoding", ImageEncoding.YUYV
+            ).produces_tensor(
                 hs.tensor.OutputSpec(
                     storage="runtime_pool",
                     memory_kind=hs.tensor.MemoryKind.HOST,
@@ -136,7 +138,15 @@ def test_preview_adapter_preserves_pixels_and_metadata(sample):
         image = hs.Input("image", Image)
 
         def setup(self, spec):
-            spec.input(self.image)
+            spec.input(self.image).expects_tensor(
+                hs.tensor.InputSpec(
+                    memory_kind=hs.tensor.MemoryKind.HOST,
+                    dtype="uint8",
+                    rank=3,
+                    axis_layout=hs.tensor.TensorAxisLayout.HWC,
+                ),
+                field="data",
+            ).expects_field("encoding", ImageEncoding.YUYV)
 
         def contract(self):
             return hs.Contract().trigger(hs.OnEach(self.image))
@@ -164,13 +174,19 @@ def test_preview_adapter_preserves_pixels_and_metadata(sample):
     sink = graph.op(Inspect, "sink")
     graph.add_flow(source.frame, adapter.image)
     graph.add_flow(adapter.frame, sink.image)
-    plan = hs.compile(graph)
+    plan = hs.compile(
+        graph,
+        hs.CompileOptions(
+            missing_tensor_evidence=hs.MissingEvidencePolicy.REJECT,
+            missing_field_evidence=hs.MissingEvidencePolicy.REJECT,
+        ),
+    )
     assert plan.ok, plan.json()
     sample.run_capture(plan, 5.0)
     assert len(received) == 1
 
 
-def test_preview_adapter_rejects_unexpected_dimensions(sample):
+def test_preview_adapter_rejects_unexpected_dimensions(sample, sessions):
     graph = hs.Graph("preview-invalid-layout", default_clock=hs.RealtimeClock)
     source = graph.op(image_source(), "source")
     adapter = graph.op(sample.YuyvPreviewOp, "adapter", width=4, height=2)
@@ -179,8 +195,23 @@ def test_preview_adapter_rejects_unexpected_dimensions(sample):
     graph.add_flow(adapter.frame, sink.image)
     plan = hs.compile(graph)
     assert plan.ok, plan.json()
-    with pytest.raises(RuntimeError, match="Preview requires YUYV images"):
+    with pytest.raises(RuntimeError):
         sample.run_capture(plan, 5.0)
+    assert len(sessions) == 1
+    session = sessions[0]
+    assert session.termination == hs.RunTermination.FAILED
+    assert not session.is_running
+    errors = [
+        diagnostic.detail.error.message
+        for diagnostic in session.diagnostics
+        if diagnostic.token == "RUNTIME_OPERATOR_CALLBACK_FAILED"
+        and diagnostic.detail is not None
+        and diagnostic.detail.operation == hs.diagnostics.DiagnosticOperation.COMPUTE
+    ]
+    assert any(
+        "Preview requires YUYV images at the configured dimensions" in message
+        for message in errors
+    ), session.summary()
 
 
 def test_frame_counter_requests_completion(sample, sessions, capsys):

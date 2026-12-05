@@ -10,11 +10,17 @@
 #include <gtest/gtest.h>
 
 #include <array>
+#include <atomic>
+#include <cstring>
 #include <chrono>
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <stdexcept>
+#include <string>
+#include <span>
+#include <thread>
 #include <utility>
 
 #include <holoscan/core/compile.hpp>
@@ -23,6 +29,8 @@
 #include <holoscan/core/execution_context.hpp>
 #include <holoscan/core/expected.hpp>
 #include <holoscan/core/graph.hpp>
+#include <holoscan/core/run.hpp>
+#include <holoscan/core/run_session.hpp>
 #include <holoscan/core/operator.hpp>
 #include <holoscan/core/operator_spec.hpp>
 #include <holoscan/core/temporal_contract.hpp>
@@ -32,6 +40,7 @@
 
 #include <sipl_capture_op/sipl_capture_op.hpp>
 #include <sipl_capture_op/sipl_capture_service.hpp>
+#include <sipl_capture_op/sipl_frame_output.hpp>
 #include <sipl_capture_op/tsc_to_ns.hpp>
 #include <sipl_capture_op/hsb_frame_metadata.hpp>
 
@@ -230,7 +239,13 @@ TEST(SIPLFrameMetadataSchemaTest, PublishesCurrentGeneratedIdentityAndPackage) {
 namespace {
 class NullFrameSinkOp final : public holoscan::Operator<> {
  public:
-  void setup(holoscan::OperatorSpec& spec) override { spec.input(input, "input").queue_depth(1U); }
+  explicit NullFrameSinkOp(std::optional<holoscan::schema::ImageEncoding> encoding = std::nullopt)
+      : encoding_(encoding) {}
+  void setup(holoscan::OperatorSpec& spec) override {
+    auto& port = spec.input(input, "input");
+    port.queue_depth(1U);
+    if (encoding_) port.expects_field(holoscan::schema::ImageFields::encoding, {*encoding_});
+  }
 
   [[nodiscard]] holoscan::Contract contract() const override {
     holoscan::Contract result;
@@ -248,6 +263,9 @@ class NullFrameSinkOp final : public holoscan::Operator<> {
   }
 
   holoscan::Input<holoscan::schema::ImageT> input;
+
+ private:
+  std::optional<holoscan::schema::ImageEncoding> encoding_;
 };
 }  // namespace
 
@@ -268,6 +286,81 @@ TEST(SIPLCaptureOpCompileTest, CudaDevicePlacementCompilesWithDeviceBinding) {
       .operator_path = "camera", .output_port = "frame", .device = holoscan::DeviceId{ 0 } });
   const holoscan::ExecutionPlan plan = holoscan::compile(graph, std::move(compile_options));
   EXPECT_TRUE(plan.ok()) << plan.json();
+}
+
+TEST(SIPLCaptureOpCompileTest, FixedEncodingProvesConsumerRequirementWithoutOpeningCamera) {
+  for (const auto encoding :
+       {holoscan::schema::ImageEncoding_NV12, holoscan::schema::ImageEncoding_CUSTOM,
+        holoscan::schema::ImageEncoding_YUYV, holoscan::schema::ImageEncoding_UYVY}) {
+    // Key setup: a lazy service, fixed producer format, and an exact encoding reader.
+    holoscan::Graph graph{"sipl-fixed-encoding"};
+    const auto camera = graph.op<mm::SIPLCaptureOp>(
+        "camera", make_test_service(), 0U, holoscan::MemoryKind::kHost, std::optional{encoding});
+    const auto sink = graph.op<NullFrameSinkOp>("sink", std::optional{encoding});
+    graph.add_flow(camera->frame, sink->input);
+    graph.set_default_clock(graph.add_clock<holoscan::RealtimeClock>("clock"));
+    holoscan::CompileOptions options;
+    options.missing_field_evidence = holoscan::MissingEvidencePolicy::kReject;
+    const auto plan = holoscan::compile(graph, std::move(options));
+    // Key assertion: field evidence comes from setup and no Discover callback is invoked.
+    EXPECT_TRUE(plan.ok()) << plan.json();
+  }
+}
+
+TEST(SIPLCaptureOpCompileTest, RejectsMismatchedFixedEncodingBeforeCompilation) {
+  // Key setup: a fixed NV12 source and a YUYV-only consumer, with no camera opened.
+  holoscan::Graph graph{"sipl-incompatible-encoding"};
+  const auto camera =
+      graph.op<mm::SIPLCaptureOp>("camera", make_test_service(), 0U, holoscan::MemoryKind::kHost,
+                                  std::optional{holoscan::schema::ImageEncoding_NV12});
+  const auto sink =
+      graph.op<NullFrameSinkOp>("sink", std::optional{holoscan::schema::ImageEncoding_YUYV});
+  graph.set_default_clock(graph.add_clock<holoscan::RealtimeClock>("clock"));
+  // Key assertion: known field conflicts reject in add_flow(), before compile() admission.
+  try {
+    graph.add_flow(camera->frame, sink->input);
+    FAIL() << "An incompatible fixed encoding edge was accepted";
+  } catch (const holoscan::RuntimeError& error) {
+    const auto detail = holoscan::make_error(error);
+    EXPECT_EQ(detail.code, holoscan::ErrorCode::kIncompatible);
+    EXPECT_TRUE(detail.message.starts_with("GRAPH_FIELD_EDGE_CONFLICT")) << detail.message;
+  }
+}
+
+TEST(SIPLCaptureOpCompileTest, RejectsConflictingGraphOverrideAndKeepsFixedEncoding) {
+  holoscan::Graph graph{"sipl-conflicting-encoding-override"};
+  const auto camera =
+      graph.op<mm::SIPLCaptureOp>("camera", make_test_service(), 0U, holoscan::MemoryKind::kHost,
+                                  std::optional{holoscan::schema::ImageEncoding_NV12});
+  const auto sink =
+      graph.op<NullFrameSinkOp>("sink", std::optional{holoscan::schema::ImageEncoding_NV12});
+  graph.add_flow(camera->frame, sink->input);
+  graph.set_default_clock(graph.add_clock<holoscan::RealtimeClock>("clock"));
+  // Key setup: restating a fixed promise is valid; a disjoint claim must fail atomically.
+  graph.configure(camera->frame)
+      .produces_field(holoscan::schema::ImageFields::encoding,
+                      {holoscan::schema::ImageEncoding_NV12});
+  try {
+    graph.configure(camera->frame)
+        .produces_field(holoscan::schema::ImageFields::encoding,
+                        {holoscan::schema::ImageEncoding_CUSTOM});
+    FAIL() << "A disjoint encoding override was accepted";
+  } catch (const holoscan::RuntimeError& error) {
+    const auto detail = holoscan::make_error(error);
+    EXPECT_EQ(detail.code, holoscan::ErrorCode::kIncompatible);
+    EXPECT_TRUE(detail.message.starts_with("GRAPH_FIELD_OVERRIDE_CONFLICT")) << detail.message;
+  }
+  holoscan::CompileOptions options;
+  options.missing_field_evidence = holoscan::MissingEvidencePolicy::kReject;
+  const auto plan = holoscan::compile(graph, std::move(options));
+  // Key assertion: the rejected override did not erase the producer's usable NV12 evidence.
+  EXPECT_TRUE(plan.ok()) << plan.json();
+}
+
+TEST(SIPLCaptureOpTest, RejectsUnsupportedFixedEncoding) {
+  EXPECT_THROW(mm::SIPLCaptureOp(make_test_service(), 0U, holoscan::MemoryKind::kHost,
+                                 holoscan::schema::ImageEncoding_RGB8),
+               std::invalid_argument);
 }
 
 // ---------------------------------------------------------------------------
@@ -301,4 +394,103 @@ TEST(TscToNsTest, LargeTickCountDoesNotOverflowUnlikeTheNaiveFormula) {
   constexpr std::uint64_t kTsc = 600'000'000'000ULL;
   constexpr std::uint64_t kFreq = 31'250'000ULL;
   EXPECT_EQ(mm::tsc_to_ns(kTsc, kFreq), 19'200'000'000'000);
+}
+
+namespace {
+class FrameLayoutSource final : public holoscan::Operator<> {
+ public:
+  holoscan::Output<holoscan::schema::ImageT> frame;
+  void setup(holoscan::OperatorSpec& spec) override {
+    spec.output(frame, "frame").max_emits_per_compute(1U)
+        .produces_tensor(mm::sipl_frame_output_spec(holoscan::MemoryKind::kHost));
+  }
+  holoscan::Contract contract() const override {
+    holoscan::Contract c;
+    c.trigger(holoscan::OnClock{.period = std::chrono::milliseconds{1}});
+    return c;
+  }
+  holoscan::expected<void, holoscan::Error> compute(holoscan::ExecutionContext&) override {
+    if (emitted_ >= 2) return {};
+    constexpr DLDataType dtype{static_cast<std::uint8_t>(kDLUInt), 8U, 1U};
+    const std::array<std::int64_t, 1> flat{12};
+    const std::array<std::int64_t, 2> packed{2, 8};
+    const std::array<std::int64_t, 2> strides{12, 1};
+    auto loan = emitted_ == 0
+        ? frame.allocate_tensor({.shape = flat, .dtype = dtype})
+        : frame.allocate_tensor({.shape = packed, .dtype = dtype,
+                                  .byte_strides = std::span<const std::int64_t>{strides}});
+    if (!loan) return holoscan::make_unexpected(std::move(loan).error());
+    auto writer = loan->write_host();
+    if (!writer) return holoscan::make_unexpected(std::move(writer).error());
+    std::memset(writer->data(), 128, emitted_ == 0 ? 12U : 20U);
+    auto committed = std::move(*writer).commit();
+    if (!committed) return holoscan::make_unexpected(std::move(committed).error());
+    holoscan::schema::ImageT descriptor;
+    descriptor.width = 4;
+    descriptor.height = 2;
+    descriptor.encoding = emitted_ == 0 ? holoscan::schema::ImageEncoding_NV12
+                                       : holoscan::schema::ImageEncoding_UYVY;
+    if (emitted_ == 0) {
+      descriptor.plane_layouts = {{0, 4, 8}, {8, 4, 4}};
+    }
+    ++emitted_;
+    return frame.emit_tensor(std::move(*loan), descriptor);
+  }
+
+ private:
+  int emitted_{};
+};
+
+class FrameLayoutSink final : public holoscan::Operator<> {
+ public:
+  explicit FrameLayoutSink(std::shared_ptr<std::atomic<int>> layouts) : layouts_(layouts) {}
+  holoscan::Input<holoscan::schema::ImageT> frame;
+  void setup(holoscan::OperatorSpec& spec) override { spec.input(frame, "frame").queue_depth(4U); }
+  holoscan::Contract contract() const override {
+    holoscan::Contract c;
+    c.trigger(holoscan::OnEach{frame});
+    return c;
+  }
+  holoscan::expected<void, holoscan::Error> compute(holoscan::ExecutionContext&) override {
+    auto sample = frame.receive();
+    if (!sample) return holoscan::make_unexpected(std::move(sample).error());
+    const auto& image = sample->data;
+    EXPECT_NE(image.data, nullptr);
+    if (!image.data) return {};
+    const auto strides = image.data->strides();
+    if (image.encoding == holoscan::schema::ImageEncoding_NV12) {
+      EXPECT_EQ(strides.size(), 1U);
+      layouts_->fetch_or(1);
+    } else if (image.encoding == holoscan::schema::ImageEncoding_UYVY) {
+      EXPECT_EQ(strides.size(), 2U);
+      if (strides.size() == 2U) EXPECT_EQ(strides[0], 12);
+      EXPECT_TRUE(image.plane_layouts.empty());
+      layouts_->fetch_or(2);
+    }
+    return {};
+  }
+
+ private:
+  std::shared_ptr<std::atomic<int>> layouts_;
+};
+}  // namespace
+
+TEST(SIPLFrameOutput, RunsBothFlatNv12AndPaddedPackedYuvLoans) {
+  auto layouts = std::make_shared<std::atomic<int>>(0);
+  holoscan::Graph graph{"sipl_mixed_layouts"};
+  auto source = graph.op<FrameLayoutSource>("source");
+  auto sink = graph.op<FrameLayoutSink>("sink", layouts);
+  graph.add_flow(source->frame, sink->frame);
+  graph.set_default_clock(graph.add_clock<holoscan::RealtimeClock>("clock"));
+  const auto plan = holoscan::compile(graph, holoscan::CompileOptions{});
+  ASSERT_TRUE(plan.ok()) << plan.json();
+  auto session = holoscan::run_async(plan);
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{2};
+  while (layouts->load() != 3 && session.is_running() &&
+         std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds{1});
+  }
+  session.request_stop();
+  session.wait();
+  EXPECT_EQ(layouts->load(), 3);
 }

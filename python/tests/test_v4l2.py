@@ -104,7 +104,7 @@ assert plan.ok, plan.summary()
 
 def test_constructor_metadata_is_introspectable():
     assert V4l2CaptureOp.name == "holoscan.camera.V4l2CaptureOp"
-    assert set(V4l2CaptureOp.ports) == {"frame"}
+    assert set(V4l2CaptureOp.ports) == {"frame", "health"}
     assert set(V4l2CaptureOp.parameters) == {
         "device",
         "width",
@@ -294,3 +294,91 @@ def test_python_and_cpp_author_the_same_plan():
         timeout=15,
     )
     assert json.loads(plan.json()) == json.loads(native.stdout)
+
+
+def compile_camera_contract(
+    *, memory_kind="host", encoding=None, dtype="uint8", rank=2
+):
+    """Compile the native Camera -> Python Image reader edge without running capture."""
+    from holoscan.schema import Image
+    from holoscan.schema.image import ImageEncoding
+
+    class Reader(hs.Operator):
+        image = hs.Input("image", Image)
+
+        def setup(self, spec):
+            spec.input(self.image).expects_tensor(
+                hs.tensor.InputSpec(
+                    memory_kind=hs.tensor.MemoryKind.HOST,
+                    dtype=dtype,
+                    rank=rank,
+                    strides=hs.tensor.TensorStridePolicy.CONTIGUOUS_ONLY,
+                ),
+                field="data",
+            ).expects_field(
+                "encoding", ImageEncoding.YUYV if encoding is None else encoding
+            )
+
+        def contract(self):
+            return hs.Contract().trigger(hs.OnEach(self.image))
+
+        def compute(self, context):
+            pass
+
+    graph, camera = make_graph(memory_kind=memory_kind)
+    sink = graph.op(Reader, "reader")
+    graph.add_flow(camera.frame, sink.image)
+    return graph
+
+
+def test_native_camera_proves_image_contract_to_python():
+    # Key setup: native camera[YUYV byte rows] -> Python reader[host uint8 rank 2].
+    plan = hs.compile(
+        compile_camera_contract(),
+        hs.CompileOptions(
+            missing_tensor_evidence=hs.MissingEvidencePolicy.REJECT,
+            missing_field_evidence=hs.MissingEvidencePolicy.REJECT,
+        ),
+    )
+    # Key assertion: both the field and Tensor facts are present through native registration.
+    assert plan.ok, plan.summary()
+    assert not any(w.token == "PORT_CONTRACT_RELAXED" for w in plan.warnings)
+
+
+@pytest.mark.parametrize(
+    "policy", [hs.MissingEvidencePolicy.REJECT, hs.MissingEvidencePolicy.WARN]
+)
+@pytest.mark.parametrize("mismatch", ["encoding", "rank", "dtype", "placement"])
+def test_native_camera_rejects_known_incompatible_image_contract(mismatch, policy):
+    from holoscan.schema.image import ImageEncoding
+
+    parameters = {
+        "encoding": {"encoding": ImageEncoding.NV12},
+        "rank": {"rank": 3},
+        "dtype": {"dtype": "uint16"},
+        "placement": {"memory_kind": "pinned"},
+    }[mismatch]
+    # Key setup: change one reader requirement; even Warn cannot admit a known mismatch.
+    token = (
+        "GRAPH_FIELD_EDGE_CONFLICT"
+        if mismatch == "encoding"
+        else "GRAPH_TENSOR_LAYOUT_EDGE_CONFLICT"
+    )
+    with pytest.raises(hs.errors.IncompatibleError, match=token) as raised:
+        hs.compile(
+            compile_camera_contract(**parameters),
+            hs.CompileOptions(
+                auto_insert_converters=False,
+                missing_tensor_evidence=policy,
+                missing_field_evidence=policy,
+            ),
+        )
+    # Authoring raises before a plan/session exists. Check the exception's original mismatch
+    # context, normalizing presentation whitespace rather than depending on line wrapping.
+    detail = {
+        "encoding": "encoding: provided=YUYV, required=NV12",
+        "rank": "rank: provided=2, required=3",
+        "dtype": "dtype: provided=uint8, required=uint16",
+        "placement": "memory_kind: provided=pinned_host, required=host",
+    }[mismatch]
+    assert detail in " ".join(str(raised.value).split()), str(raised.value)

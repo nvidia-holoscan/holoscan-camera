@@ -2,6 +2,10 @@
 
 Camera source components for Holoscan SDK 5.x.
 
+Holoscan SDK 5.1 is required. Python workflows also require matching SDK Python
+bindings; C++-only setups do not. A compatible 5.1 prerelease revision can be used
+until SDK 5.1.0 is tagged. See the [developer guide](DEVELOPER.md#holoscan-sdk-baseline) for setup.
+
 This is a Holoscan Module: a self-contained, redistributable C++ library that
 extends [Holoscan SDK](https://developer.nvidia.com/holoscan-sdk) with reusable
 operators under the `holoscan::camera` namespace.
@@ -21,7 +25,7 @@ libraries; installing the SDK alone does not establish camera compatibility.
 | `SIPLCaptureOp` | - | - | - | - | Supported |
 | `ArgusCaptureOp` | - | - | - | Supported | - |
 
-The table describes Holoscan Camera 1.0 support. "Supported" identifies a
+The table describes Holoscan Camera 1.1 support. "Supported" identifies a
 combination intended for Holoscan validation. SIPL capture is supported only on
 Jetson AGX Thor with JetPack 7.2.1 in this release.
 SIPL on IGX Thor T5000 requires JetPack 7.2.1.
@@ -67,6 +71,28 @@ See the [Python guide](python/README.md#included-operators) for import and build
 | `SIPLCaptureOp` | Capture RAW10/NV12 frames from NvSIPL-managed cameras on Jetson AGX Thor (aarch64 only) | [Usage and interface](operators/sipl_capture_op/README.md) |
 | `ArgusCaptureOp` | Capture ISP-processed Jetson Argus images with sensor metadata and bounded native buffers | [Usage, timing contract, and qualification limits](operators/argus_capture_op/README.md) |
 
+### Acquisition health
+
+`V4l2CaptureOp`, `ArgusCaptureOp`, and `SIPLCaptureOp` provide an optional
+`health` output carrying the SDK 5.1 `holoscan::schema::AcquisitionHealthT`
+record. Connect it to a health consumer to observe sequence gaps, explicitly
+counted operator drops, and non-fatal capture stalls alongside the frame stream.
+
+Health counts are cumulative within a stream epoch. A record is emitted when
+the stream first has something to report, then after an anomaly; it is not a
+per-frame heartbeat. Restarting the stream resets the counts and increments
+`epoch`. Counter attribution depends on the backend. In SIPL, `lost` includes
+sequence gaps caused by unread service-buffer replacement when capture outpaces
+`compute()`, as well as device-side gaps; it does not identify device loss alone.
+SIPL's `dropped` counts explicitly accounted compute-side discards. Existing
+fatal capture deadlines and the Argus and SIPL vendor metadata outputs retain
+their behavior.
+
+Stall accounting depends on the backend. See the [V4L2](operators/v4l2_capture_op/README.md#interface),
+[Argus](operators/argus_capture_op/README.md#graph-interface), and
+[SIPL](operators/sipl_capture_op/README.md#siplcaptureop) guides for counter definitions,
+timing rules, and output contracts.
+
 ## Applications
 
 | Application | Purpose | Guide |
@@ -97,20 +123,20 @@ a general Camera operator configuration format.
 Use the operator guides for C++ construction examples and each application's
 guide for the CLI options it implements.
 
-## Install Holoscan Camera 1.0
+## Install Holoscan Camera 1.1
 
 ### Python wheel
 
-Install the [published Camera wheel](https://pypi.org/project/holoscan-camera/1.0.0/)
+Install the [published Camera wheel](https://pypi.org/project/holoscan-camera/1.1.0/)
 in a CPython 3.12 or newer virtual environment on Linux with glibc 2.39 or
 newer (such as Ubuntu 24.04) and a compatible CUDA 13 runtime:
 
 ```bash
-python -m pip install "holoscan-camera==1.0.0"
+python -m pip install "holoscan-camera==1.1.0"
 ```
 
 This installs the architecture-specific Camera CUDA 13 wheel and its
-`holoscan-core-cu13==5.0.0` dependency. Optional SIPL and Argus capture require
+`holoscan-core-cu13==5.1.0` dependency. Optional SIPL and Argus capture require
 the supported hardware and matching BSP runtime described in
 [Supported platforms](#supported-platforms). See the
 [Python guide](python/README.md) for imports and backend requirements.
@@ -129,10 +155,21 @@ CMake integration.
   on BSP-based devices; an ARM64 SBSA package does not establish SIPL or Argus
   support.
 
+## API and ABI compatibility
+
+Holoscan Camera public APIs are Beta under the Holoscan SDK
+[API stability](https://docs.nvidia.com/holoscan/sdk-user-guide/introduction/api-stability)
+labels. Like Holoscan SDK, Camera makes no API or ABI compatibility guarantee
+across releases, including patch releases; API changes are listed in the
+[release notes](RELEASE_NOTES.md). Each Camera release is built for one
+SDK minor release, and the Debian and wheel packages pin that SDK dependency.
+Rebuild applications against matching Camera and SDK headers and libraries when
+you upgrade either one.
+
 ## Build, test, and consume
 
-Set `HOLOSCAN_SDK_ROOT` to an SDK 5.x installation containing `holoscan::sensor_io`;
-see the [SDK installation guide](https://docs.nvidia.com/holoscan/sdk-user-guide/setup/sdk-installation).
+Set `HOLOSCAN_SDK_ROOT` to a Holoscan SDK 5.x installation that meets the
+[build requirements](#building-without-holohub-cli).
 Run these commands from the Camera repository root. Graph validation and unit
 tests do not qualify physical capture;
 follow each application guide for live-camera tests.
@@ -186,7 +223,7 @@ Python version.
 
 | Requirement | Version |
 | --- | --- |
-| Holoscan SDK | 5.0 with `sensor_io`; see [SDK installation](https://docs.nvidia.com/holoscan/sdk-user-guide/setup/sdk-installation) |
+| Holoscan SDK | 5.1 with `sensor_io`. See [SDK installation](https://docs.nvidia.com/holoscan/sdk-user-guide/setup/sdk-installation). |
 | CUDA Toolkit | 13.x |
 | CMake | >= 4.0 |
 | C++ compiler | C++20 |
@@ -241,17 +278,18 @@ to Holoscan SDK Python graphs. See individual components for support details.
 <!-- holoscan-markdown-only:begin -->
 ## Holoscan SDK Setup
 
-Use Holoscan SDK 5.0 GA for Camera 1.0. The published source baseline is
-listed below; see [installation options](#install-holoscan-camera-10) for
-prebuilt Camera packages.
+Use Holoscan SDK 5.1 for Camera 1.1. See
+[installation options](#install-holoscan-camera-11) for prebuilt Camera packages.
+If a matching SDK package is unavailable, build a compatible SDK checkout
+using the steps below.
+
+For Camera 1.1, the published SDK source reference is:
 
 <!-- module-docs:sdk-source -->
-The published SDK 5.0.0 source tag (`v5.0.0`) is one baseline; see the
-[SDK 5.0.0 release notes](https://github.com/nvidia-holoscan/holoscan-sdk/releases/tag/v5.0.0)
+SDK 5.1.0 source baseline: `v5.1.0`. See the
+[SDK 5.1.0 release notes](https://github.com/nvidia-holoscan/holoscan-sdk/releases/tag/v5.1.0)
 for release details.
 <!-- /module-docs:sdk-source -->
-
-For custom SDK development, use the installation built from your selected SDK checkout.
 
 For SDK container selection, see the
 [developer guide](DEVELOPER.md#public-sdk-container).
@@ -295,15 +333,16 @@ Python-enabled SDK installation and CPython 3.12 or newer. See the
 
 ## FAQ + Troubleshooting
 
-### Integrating with custom Holoscan SDK 5.0 development
+### Integrating with a custom Holoscan SDK 5.x build
 
 Use the local SDK workflow in the
 [developer guide](DEVELOPER.md#holoscan-sdk-baseline) to develop Camera against
 a custom Holoscan SDK installation:
 
-1. Develop and test changes in the Holoscan SDK 5.0 project
-2. Update the Holoscan SDK 5.0 installation folder to latest development
-3. Rebuild Holoscan Camera against the local SDK installation as documented above
+1. Develop and test your changes in an SDK checkout that meets the
+   [build requirements](#building-without-holohub-cli).
+2. Build and install the SDK with `sensor_io`.
+3. Set `HOLOSCAN_SDK_ROOT` to that installation and rebuild Holoscan Camera.
 
 ### SDK installation troubleshooting
 
@@ -314,14 +353,14 @@ that check does not verify whether it includes `holoscan::sensor_io`. Set
 If CMake finds the SDK package but reports `holoscan_FOUND` as `FALSE`, the
 installation may be missing the required `sensor_io` component. Check for
 `holoscan-sensor-io-targets.cmake` in the SDK installation. If it is missing,
-rebuild and install your selected Holoscan SDK 5.0 source with `sensor_io`, then update
+rebuild and install your SDK checkout with `sensor_io`, then update
 `HOLOSCAN_SDK_ROOT` and configure Holoscan Camera again.
 
 ### Incorrect SDK installation
 
-Holoscan Camera depends on Holoscan SDK 5.0 and its CUDA 13 dependency. Earlier Holoscan installations are not
-compatible. Start with clean build and installation folders and a compatible SDK source
-baseline from [SDK installation](https://docs.nvidia.com/holoscan/sdk-user-guide/setup/sdk-installation), then try again.
+Check that your SDK and CUDA installations meet the
+[build requirements](#building-without-holohub-cli). When switching SDK
+versions, start with clean build and installation directories.
 The SDK package version alone does not establish source compatibility.
 
 ## License

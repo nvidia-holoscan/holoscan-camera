@@ -2,8 +2,8 @@
   "$schema": "urn:holoscan:module:v2",
   "module": {
     "name": "holoscan-camera",
-    "version": "1.0.0",
-    "description": "Concrete camera implementations for Holoscan SDK 5.0",
+    "version": "1.1.0",
+    "description": "Concrete camera implementations for Holoscan SDK 5.1",
     "authors": [
       {
         "name": "Holoscan Team",
@@ -17,8 +17,8 @@
       "python": "holoscan.camera"
     },
     "holoscan_sdk": {
-      "minimum_required_version": "5.0.0",
-      "tested_versions": ["5.0.0"]
+      "minimum_required_version": "5.1.0",
+      "tested_versions": ["5.1.0"]
     },
     "platforms": ["x86_64", "aarch64"],
     "tags": ["Camera", "V4L2", "SIPL", "Argus", "Jetson", "IGX"],

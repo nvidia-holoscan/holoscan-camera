@@ -37,7 +37,7 @@ if(HOLOSCAN_CAMERA_BUILD_TESTING)
     foreach(placement IN ITEMS host pinned device)
         # kCudaDevice reports the bound ordinal alongside the kind, the host kinds bind nothing.
         set(expected_placement "${placement}")
-        set(placement_labels "plan")
+        set(placement_labels "camera;v4l2;plan")
         if(placement STREQUAL "device")
             set(expected_placement "device:0")
             # A device-resident pool needs a real GPU, unlike the host placements, so a runner

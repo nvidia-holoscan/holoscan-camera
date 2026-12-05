@@ -5,7 +5,7 @@
 # Decode and visualize a frame saved by sipl_frame_saver.
 #
 # Each frame consists of:
-#   frame_<seq>.raw  — packed device bytes (RAW10 or NV12)
+#   frame_<seq>.raw  — image bytes (RAW10, NV12, UYVY, or YUYV)
 #   frame_<seq>.txt  — ImageT descriptor metadata
 #
 # RAW10 frames report encoding=CUSTOM: NvSci's X2Rc10Rb10Ra10 packing (three 10-bit
@@ -258,6 +258,39 @@ def _to_display(arr: np.ndarray, stretch: bool) -> np.ndarray:
     return out
 
 
+def decode_packed_yuv422(
+    data: bytes, width: int, height: int, encoding: str, mono: bool = False
+) -> np.ndarray:
+    """Decode tightly packed saver rows; a final odd pixel still occupies a complete pair."""
+    if encoding not in ("UYVY", "YUYV"):
+        raise ValueError(f"Unsupported packed-YUV encoding: {encoding}")
+    if width <= 0 or height <= 0:
+        raise ValueError("Packed-YUV dimensions must be positive")
+    pair_width = ((width + 1) // 2) * 2
+    expected_bytes = pair_width * height * 2
+    if len(data) != expected_bytes:
+        raise ValueError(
+            f"Packed-YUV file has {len(data)} bytes; expected {expected_bytes} "
+            f"for {width}x{height} {encoding} without row padding"
+        )
+    packed = np.frombuffer(data, dtype=np.uint8).reshape(height, pair_width, 2)
+    if mono:
+        luma = packed[:, :width, 1 if encoding == "UYVY" else 0]
+        return np.repeat(luma[:, :, None], 3, axis=2)
+    try:
+        import cv2
+    except ImportError as error:
+        raise ValueError(
+            "Packed-YUV color decoding requires opencv-python; install it or use --mono"
+        ) from error
+    # OpenCV's packed-YUV conversion assumes BT.601 limited range. This is a preview,
+    # not a color-calibrated conversion for sensors using another matrix or range.
+    conversion = (
+        cv2.COLOR_YUV2BGR_UYVY if encoding == "UYVY" else cv2.COLOR_YUV2BGR_YUY2
+    )
+    return cv2.cvtColor(packed, conversion)[:, :width]
+
+
 # ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
@@ -418,6 +451,12 @@ def main():
             luma = luma[roi_offset_y:]
         bgr = np.stack([luma, luma, luma], axis=-1)
         print(f"NV12 luma-only preview: {width}×{luma.shape[0]}")
+
+    elif encoding in ("UYVY", "YUYV"):
+        try:
+            bgr = decode_packed_yuv422(raw, width, height, encoding, mono=args.mono)
+        except ValueError as error:
+            sys.exit(str(error))
 
     elif encoding == "CUSTOM":
         sys.exit(

@@ -9,5 +9,5 @@ target_link_libraries(test_argus_capture_op PRIVATE argus_capture_impl GTest::gt
 if(HOLOSCAN_CAMERA_RUN_ARGUS_TESTS)
     include(GoogleTest)
     gtest_discover_tests(test_argus_capture_op DISCOVERY_MODE PRE_TEST
-        PROPERTIES LABELS "unit;argus" TIMEOUT 15)
+        PROPERTIES LABELS "camera;argus;unit" TIMEOUT 15)
 endif()

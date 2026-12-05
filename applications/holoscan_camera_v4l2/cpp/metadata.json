@@ -16,8 +16,8 @@
             "0.2.0": "Streams from a real device in the capture mode and surveys capture-time coverage, sample flags, and end-to-end latency"
         },
         "holoscan_sdk": {
-            "minimum_required_version": "5.0.0",
-            "tested_versions": ["5.0.0"]
+            "minimum_required_version": "5.1.0",
+            "tested_versions": ["5.1.0"]
         },
         "platforms": ["x86_64", "aarch64"],
         "tags": ["Camera", "V4L2", "Sensor IO", "Diagnostics"],

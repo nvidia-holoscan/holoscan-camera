@@ -18,6 +18,11 @@
 #include <cstdint>
 #include <stdexcept>
 #include <string>
+#include <utility>
+
+#include <holoscan/core/compile.hpp>
+#include <holoscan/core/graph.hpp>
+#include <holoscan/time/realtime_clock.hpp>
 
 #include <holoscan/core/lifecycle.hpp>
 #include <holoscan/sensor_io/lifecycle_guards.hpp>
@@ -297,4 +302,57 @@ TEST(V4l2TimestampFlagsTest, AnUnrecognizedSourceIsNotTreatedAsAStart) {
   constexpr std::uint32_t kUndefinedSource = 0x00070000U;
 
   EXPECT_EQ(mm::v4l2::source_of(kUndefinedSource), mm::v4l2::TimestampSource::kUnknown);
+}
+
+namespace {
+// Requires all facts needed by a byte-row YUYV reader without opening a capture device.
+class YuyvContractSink final : public holoscan::Operator<> {
+ public:
+  explicit YuyvContractSink(holoscan::MemoryKind kind) : kind_(kind) {}
+  holoscan::Input<holoscan::schema::ImageT> input;
+  void setup(holoscan::OperatorSpec& spec) override {
+    spec.input(input, "input")
+        .expects_field(holoscan::schema::ImageFields::encoding,
+                       {holoscan::schema::ImageEncoding_YUYV})
+        .expects_tensor(holoscan::TensorInputSpec{
+            .representation = {.memory_kind = kind_,
+                               .dtype = mm::kFrameElementDtype,
+                               .rank = 2U,
+                               .strides = holoscan::TensorStridePolicy::kContiguousOnly}});
+  }
+  holoscan::Contract contract() const override {
+    holoscan::Contract result;
+    result.trigger(holoscan::OnEach{input});
+    return result;
+  }
+  holoscan::expected<void, holoscan::Error> compute(holoscan::ExecutionContext&) override {
+    return {};
+  }
+
+ private:
+  holoscan::MemoryKind kind_;
+};
+}  // namespace
+
+TEST(V4l2CapturePortContractTest, ProvesYuyvByteRowsInEveryPlacementWithoutACamera) {
+  for (const auto kind : {holoscan::MemoryKind::kHost, holoscan::MemoryKind::kPinnedHost,
+                          holoscan::MemoryKind::kCudaDevice}) {
+    // Key setup: camera[YUYV, uint8, rank 2] --> sink[matching byte-row requirements].
+    holoscan::Graph graph{"v4l2-port-contract"};
+    const auto camera = graph.op<mm::V4l2CaptureOp>("camera", "/dev/holoscan-contract-test-missing",
+                                                    640, 480, 30, "camera", kind);
+    const auto sink = graph.op<YuyvContractSink>("sink", kind);
+    graph.add_flow(camera->frame, sink->input);
+    graph.set_default_clock(graph.add_clock<holoscan::RealtimeClock>("clock"));
+    holoscan::CompileOptions options;
+    options.missing_tensor_evidence = holoscan::MissingEvidencePolicy::kReject;
+    options.missing_field_evidence = holoscan::MissingEvidencePolicy::kReject;
+    if (kind == holoscan::MemoryKind::kCudaDevice) {
+      options.deployment.bind_tensor_output_device(holoscan::TensorOutputDevicePlacement{
+          .operator_path = "camera", .output_port = "frame", .device = holoscan::DeviceId{0}});
+    }
+    const auto plan = holoscan::compile(graph, std::move(options));
+    // Key assertion: every declared fact is proved; no camera or CUDA allocation is needed.
+    EXPECT_TRUE(plan.ok()) << plan.json();
+  }
 }

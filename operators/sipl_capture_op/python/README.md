@@ -105,11 +105,16 @@ and a construction that fails holds nothing and leaves the graph unchanged.
 
 `SIPLCaptureService(camera_config="", json_config="", raw_output=False,
 capture_queue_depth=4, nito_base_path="/var/nvidia/nvcam/settings/sipl",
-timeout_us=3000000, cuda_device=0)` takes the native constructor's arguments.
+timeout_us=3000000, cuda_device=0, link_masks=[], yuv422_overrides=[])` takes the native constructor's arguments.
 Constructing it opens no camera. `get_camera_info()` and `camera_count()`
 initialize NvSIPL, which opens the cameras; `list_available_configs()` prints the
 configurations. `CameraInfo`, `PixelFormat`, and `BayerFormat` describe each
 camera's frames, including the RAW geometry and Bayer phase.
+
+`link_masks` selects physical GMSL links, one plain bit mask per transport. Each
+`YUV422SensorOverride` provides `sensor_name`, `pixel_order`, and optional vendor-specific
+`link_restore_delay_ms`. `PixelFormat` includes `UYVY` and `YUYV`; those sensors bypass the ISP
+regardless of `raw_output`. Driver settings and format-conflict checks use only selected modules.
 
 The `sensor_data` port uses `holoscan_camera.schema.SIPLFrameMetadata` and the
 canonical payload name `holoscan.camera.SIPLFrameMetadata`; `SIPLWbGain`

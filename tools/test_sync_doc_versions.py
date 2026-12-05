@@ -24,6 +24,7 @@ class SyncDocVersionsTest(unittest.TestCase):
             '{"sdk_source_tag":"v5.0.0-ea3"}'
         )
         (self.root / "README.md").write_text(marked("sdk-source"))
+        (self.root / "docs/README.md").write_text("Documentation guide\n")
         (self.root / "DEVELOPER.md").write_text("CUDA 13.x; Camera 0.6.0\n")
         (self.root / "RELEASE_NOTES.md").write_text("History: SDK v5.0.0-ea2\n")
         (self.root / "holoscan_camera").write_text(
@@ -130,6 +131,55 @@ class SyncDocVersionsTest(unittest.TestCase):
         config.write_text('{"planned_sdk_image":"example.com/unreviewed:latest"}')
         with self.assertRaises(ValueError):
             synchronize(self.root)
+
+    def test_sdk51_source_baseline_does_not_claim_publication(self):
+        (self.root / "docs/sdk-baseline.json").write_text(
+            json.dumps({"sdk_source_tag": "v5.1.0"})
+        )
+        result = render(self.root, "sdk-source")
+        self.assertIn("v5.1.0", result)
+        self.assertIn("source baseline", result)
+        self.assertNotIn("planned", result)
+        self.assertNotIn("The published SDK", result)
+        synchronize(self.root, True)
+        self.assertEqual(synchronize(self.root), [])
+
+    def test_documentation_inventory_tracks_both_inputs_and_keeps_sync_note_in_block(
+        self,
+    ):
+        path = self.root / "docs/README.md"
+        path.write_text(marked("sdk-source"))
+        (self.root / "docs/ga-container.json").write_text(
+            json.dumps(
+                {
+                    "planned_sdk_image": "nvcr.io/nvidia/clara-holoscan/holoscan:v5.0.0-cuda13"
+                }
+            )
+        )
+        synchronize(self.root, True)
+        for name, key, value in (
+            ("sdk-baseline.json", "sdk_source_tag", "v5.1.0"),
+            (
+                "ga-container.json",
+                "planned_sdk_image",
+                "nvcr.io/nvidia/clara-holoscan/holoscan:v5.1.0-cuda13",
+            ),
+        ):
+            (self.root / "docs" / name).write_text(json.dumps({key: value}))
+            before = path.read_bytes()
+            self.assertIn("docs/README.md", synchronize(self.root))
+            self.assertEqual(path.read_bytes(), before)
+            synchronize(self.root, True)
+            self.assertIn(value, path.read_text())
+        text = path.read_text()
+        self.assertLess(
+            text.index("<!-- module-docs:sdk-source -->"), text.index("| Input |")
+        )
+        self.assertLess(
+            text.index("When updating the SDK baseline"),
+            text.index("<!-- /module-docs:sdk-source -->"),
+        )
+        self.assertEqual(synchronize(self.root), [])
 
     def test_missing_or_ambiguous_wrapper_default_fails(self):
         for value in ["", (self.root / "holoscan_camera").read_text() * 2]:

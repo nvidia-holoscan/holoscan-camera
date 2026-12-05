@@ -4,7 +4,7 @@
 cmake_minimum_required(VERSION 4.0)
 
 project(holoscan_camera
-    VERSION 1.0.0
+    VERSION 1.1.0
     DESCRIPTION "Camera capture implementations for Holoscan SDK 5"
     LANGUAGES CXX
 )
@@ -20,7 +20,7 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 # ---------------------------------------------------------------------------
 
 if(NOT TARGET holoscan::core OR NOT TARGET holoscan::sensor_io)
-    find_package(holoscan 5 REQUIRED COMPONENTS core sensor_io)
+    find_package(holoscan 5.1 REQUIRED COMPONENTS core sensor_io)
 endif()
 
 # The standalone package build is an FHS package. holoscan-cli defines
@@ -161,6 +161,11 @@ option(HOLOSCAN_CAMERA_RUN_ARGUS_TESTS
 option(HOLOSCAN_CAMERA_RUN_SIPL_TESTS
     "Register SIPL Python tests for execution with a compatible BSP runtime" ON)
 
+# CI turns a missing optional Python test dependency into a configure error, so that a lane
+# meant to run those tests cannot pass by skipping them.
+option(HOLOSCAN_CAMERA_REQUIRE_PYTHON_TEST_DEPENDENCIES
+    "Fail configuration instead of skipping Python tests whose dependencies are missing" OFF)
+
 # ---------------------------------------------------------------------------
 # CMake helpers
 # ---------------------------------------------------------------------------
@@ -195,6 +200,6 @@ if(HOLOSCAN_CAMERA_BUILD_PYTHON)
     add_subdirectory(python)
 endif()
 
-if(HOLOSCAN_CAMERA_BUILD_TESTING AND PKG_holoscan_camera)
+if(HOLOSCAN_CAMERA_BUILD_TESTING)
     add_subdirectory(tests)
 endif()

@@ -34,8 +34,9 @@ mkdir -p "$(dirname "${manifest}")"
 fetch_package() {
     local repository=$1 package=$2
     local index=${download_dir}/${repository}-Packages
+    # Avoid the repository's HTTP/2 protocol errors and retry failed transfers.
     if [[ ! -f ${index} ]]; then
-        curl -fsSL --retry 3 \
+        curl --http1.1 -fsSL --retry 3 --retry-all-errors --connect-timeout 30 \
             "https://repo.download.nvidia.com/jetson/${repository}/dists/r${l4t_series}/main/binary-arm64/Packages" \
             -o "${index}"
     fi
@@ -60,7 +61,8 @@ fetch_package() {
         echo "${package} for L4T ${l4t_version} not found in ${repository}" >&2
         exit 1
     fi
-    curl -fsSL --retry 3 "https://repo.download.nvidia.com/jetson/${repository}/${filename}" \
+    curl --http1.1 -fsSL --retry 3 --retry-all-errors --connect-timeout 30 \
+        "https://repo.download.nvidia.com/jetson/${repository}/${filename}" \
         -o "${download_dir}/${package}.deb"
     echo "${checksum}  ${download_dir}/${package}.deb" | sha256sum --check --status
     echo "${package}=${version} sha256=${checksum}" | tee -a "${manifest}"

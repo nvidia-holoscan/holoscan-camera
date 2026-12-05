@@ -3,7 +3,7 @@
 
 # HolovizOp and BayerDemosaicOp come from the SDK's visualization and vision components.
 if(NOT TARGET holoscan::visualization::op_holoviz OR NOT TARGET holoscan::vision)
-    find_package(holoscan 5 REQUIRED COMPONENTS vision visualization)
+    find_package(holoscan 5.1 REQUIRED COMPONENTS vision visualization)
 endif()
 
 # The --raw path's RAW10 unpack kernel. Default to every major GPU architecture, so building needs
@@ -46,7 +46,7 @@ if(HOLOSCAN_CAMERA_BUILD_TESTING)
             COMMAND $<TARGET_FILE:sipl_player> --validate ${ARGN})
         set_tests_properties(sipl_player_validate_${name} PROPERTIES
             PASS_REGULAR_EXPRESSION "graph validation complete \\(${expected}\\)"
-            LABELS "plan;gpu")
+            LABELS "camera;sipl;plan;gpu")
     endfunction()
     add_sipl_player_validation(isp "isp, tiled")
     add_sipl_player_validation(raw "raw, tiled" --raw)

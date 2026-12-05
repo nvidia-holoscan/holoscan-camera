@@ -6,6 +6,7 @@
 #include <chrono>
 #include <cstdint>
 #include <memory>
+#include <optional>
 
 #include <holoscan/core/errors.hpp>
 #include <holoscan/core/execution_context.hpp>
@@ -18,6 +19,7 @@
 #include <holoscan/core/tensor_output_loan.hpp>
 #include <holoscan/schema/flatbuffer_schema_package.hpp>
 #include <holoscan/sensor_io/clock_discipline.hpp>
+#include <holoscan/sensor_io/diagnostics_schema.hpp>
 
 // Generated at build time by holoscan_add_flatbuffer_schema (sipl_frame_metadata.fbs).
 // Provides holoscan::camera::SIPLFrameMetadataT and schema_identity<> specialization.
@@ -53,7 +55,7 @@ class PublishedFrameSequence {
  * @brief Holoscan SDK 5.x SIPL camera capture operator.
  *
  * Acquires one frame per compute() activation from a single camera managed by
- * SIPLCaptureService and emits it as a holoscan::Tensor on the `frame` output port.
+ * SIPLCaptureService and emits a typed Image with Tensor storage on the `frame` output port.
  *
  * Multiple SIPLCaptureOp instances can share one SIPLCaptureService when
  * capturing from a multi-camera rig; the service starts streaming when the
@@ -86,13 +88,19 @@ class SIPLCaptureOp final : public holoscan::Operator<> {
   ///                    application to bind a device via
   ///                    `CompileOptions::deployment.bind_tensor_output_device()`; the binding must
   ///                    be absent for the two host kinds.
-  /// @throws std::invalid_argument if \p service is null or \p memory_kind is unsupported.
+  /// @param frame_encoding Optional fixed output encoding (NV12, CUSTOM RAW10, YUYV or UYVY).
+  ///                       Narrows the port contract; a different captured format fails the run.
+  ///                       Without it the contract admits every supported format.
+  ///                       Prefer it to graph-level narrowing for a Discover-time format check
+  ///                       before streaming; it selects both the encoding and Tensor rank.
+  /// @throws std::invalid_argument if the service, memory kind or encoding is unsupported.
   explicit SIPLCaptureOp(
-      std::shared_ptr<SIPLCaptureService> service,
-      std::uint32_t camera_index,
-      holoscan::MemoryKind memory_kind = holoscan::MemoryKind::kCudaDevice);
+      std::shared_ptr<SIPLCaptureService> service, std::uint32_t camera_index,
+      holoscan::MemoryKind memory_kind = holoscan::MemoryKind::kCudaDevice,
+      std::optional<holoscan::schema::ImageEncoding> frame_encoding = std::nullopt);
+  ~SIPLCaptureOp() override;
 
-  // Declares the two output ports (frame, sensor_data), the frame-ready
+  // Declares the three output ports (frame, sensor_data, health), the frame-ready
   // NotificationSource, and registers the sensor lifecycle hooks.
   void setup(holoscan::OperatorSpec& spec) override;
 
@@ -117,6 +125,18 @@ class SIPLCaptureOp final : public holoscan::Operator<> {
   // Output ports
   holoscan::Output<holoscan::schema::ImageT> frame;
   holoscan::Output<SIPLFrameMetadataT> sensor_data;
+  /// @brief Cumulative acquisition health, published the first time each stream has something to
+  /// report, which a dropped frame can do before the first published one, and then only when it
+  /// changes.
+  /// @note A frame is dropped when it was acquired and then skipped for an unusable HSB timestamp,
+  /// or discarded because the tensor pool was exhausted. Unlike the degraded flag on the next
+  /// frame, those frames are not counted as lost. A timeout is each expiry of three frame periods
+  /// (never shorter than 100 ms) between consecutive frames, measured on the frames' capture TSC.
+  /// The period is the shortest interval seen this stream, because the camera configuration that
+  /// sets the rate is not visible here. SIPL wakes this operator only when a frame arrives, so a
+  /// stall is reported with the frame that ends it, and only when that frame's device sequence
+  /// follows the previous one: across a gap the service may have replaced unread buffers.
+  holoscan::Output<holoscan::schema::AcquisitionHealthT> health;
 
   /// @brief Placement the published frame is allocated in.
   [[nodiscard]] holoscan::MemoryKind memory_kind() const noexcept { return memory_kind_; }
@@ -127,6 +147,7 @@ class SIPLCaptureOp final : public holoscan::Operator<> {
   std::shared_ptr<SIPLCaptureService> service_;
   std::uint32_t camera_index_;
   holoscan::MemoryKind memory_kind_{ holoscan::MemoryKind::kCudaDevice };
+  std::optional<holoscan::schema::ImageEncoding> frame_encoding_;
   std::uint32_t timeout_us_{};  // The service's default_timeout_us(), copied in on_configure().
 
   holoscan::sensor_io::StageGuards guards_;
@@ -142,6 +163,11 @@ class SIPLCaptureOp final : public holoscan::Operator<> {
   HsbTimestampGate hsb_gate_;
   holoscan::NotificationSource frame_ready_;
   holoscan::NotificationSender sender_;
+
+  // Defined in the source file, so the installed header does not carry the module's private stall
+  // helpers.
+  struct HealthState;
+  std::unique_ptr<HealthState> health_state_;
 };
 
 }  // namespace holoscan::camera

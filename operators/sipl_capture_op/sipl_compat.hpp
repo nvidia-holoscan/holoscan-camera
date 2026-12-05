@@ -40,6 +40,7 @@ using ModuleTypeVar = nvsipl::sensorconfig::ModuleType;
 using CoEModuleType = nvsipl::sensorconfig::CoEModule;
 using CoESensorConfig = nvsipl::sensorconfig::CoECameraSensorConfig;
 using CoETransport = nvsipl::sensorconfig::CoETransportConfig;
+using GMSLModuleType = nvsipl::sensorconfig::GmslModule;
 using TransportConfig = nvsipl::sensorconfig::TransportConfig;
 using MacAddress = nvsipl::sensorconfig::MacAddress;
 using VCInfo = nvsipl::sensorconfig::CommonSensorConfig::VirtualChannelInfo;
@@ -64,7 +65,7 @@ using VCInfo = nvsipl::SensorInfo::VirtualChannelInfo;
 
 #if SIPL_V2
 
-inline const VCInfo& get_first_vcInfo(const nvsipl::sensorconfig::CoECameraSensorConfig& sensor_config) {
+inline const VCInfo& get_first_vcInfo(const nvsipl::sensorconfig::CommonSensorConfig& sensor_config) {
     if (sensor_config.vcInfoList.empty()) {
         throw std::runtime_error("No virtual channels found in sensor");
     }
@@ -77,6 +78,26 @@ inline const nvsipl::sensorconfig::CoECameraSensorConfig& get_first_coe_sensor(c
         throw std::runtime_error("No sensors found in CoE module");
     }
     return std::get<nvsipl::sensorconfig::CoECameraSensorConfig>(coe.sensorConfigs[0]);
+}
+
+inline const nvsipl::sensorconfig::CommonSensorConfig& get_first_sensor(const ModuleConfig& mod) {
+    if (const auto* coe = std::get_if<nvsipl::sensorconfig::CoEModule>(&mod.moduleType)) {
+        if (coe->sensorConfigs.empty()) {
+            throw std::runtime_error("No sensors found in CoE module");
+        }
+        return std::get<nvsipl::sensorconfig::CoECameraSensorConfig>(coe->sensorConfigs[0]);
+    }
+    if (const auto* gmsl = std::get_if<nvsipl::sensorconfig::GmslModule>(&mod.moduleType)) {
+        if (gmsl->sensorConfigs.empty()) {
+            throw std::runtime_error("No sensors found in GMSL module");
+        }
+        return std::visit(
+            [](const auto& sensor) -> const nvsipl::sensorconfig::CommonSensorConfig& {
+                return sensor;
+            },
+            gmsl->sensorConfigs[0]);
+    }
+    throw std::runtime_error("Unsupported SIPL camera module type");
 }
 
 #endif
@@ -117,13 +138,22 @@ inline bool is_coe_module(const ModuleConfig& mod) {
 #endif
 }
 
+inline bool is_gmsl_module(const ModuleConfig& mod) {
+#if SIPL_V2
+    return std::holds_alternative<nvsipl::sensorconfig::GmslModule>(mod.moduleType);
+#else
+    (void)mod;
+    return false;
+#endif
+}
+
 // ============================================================
 // Sensor info accessors
 // ============================================================
 
 inline uint32_t get_sensor_id(const ModuleConfig& mod) {
 #if SIPL_V2
-    return get_first_coe_sensor(mod).id;
+    return get_first_sensor(mod).id;
 #else
     return mod.sensorInfo.id;
 #endif
@@ -131,7 +161,7 @@ inline uint32_t get_sensor_id(const ModuleConfig& mod) {
 
 inline uint32_t get_resolution_width(const ModuleConfig& mod) {
 #if SIPL_V2
-    return get_first_vcInfo(get_first_coe_sensor(mod)).resolution.width;
+    return get_first_vcInfo(get_first_sensor(mod)).resolution.width;
 #else
     return mod.sensorInfo.vcInfo.resolution.width;
 #endif
@@ -139,7 +169,7 @@ inline uint32_t get_resolution_width(const ModuleConfig& mod) {
 
 inline uint32_t get_resolution_height(const ModuleConfig& mod) {
 #if SIPL_V2
-    return get_first_vcInfo(get_first_coe_sensor(mod)).resolution.height;
+    return get_first_vcInfo(get_first_sensor(mod)).resolution.height;
 #else
     return mod.sensorInfo.vcInfo.resolution.height;
 #endif
@@ -147,7 +177,7 @@ inline uint32_t get_resolution_height(const ModuleConfig& mod) {
 
 inline NvSiplCapInputFormatType get_input_format(const ModuleConfig& mod) {
 #if SIPL_V2
-    return get_first_vcInfo(get_first_coe_sensor(mod)).inputFormat;
+    return get_first_vcInfo(get_first_sensor(mod)).inputFormat;
 #else
     return mod.sensorInfo.vcInfo.inputFormat;
 #endif
@@ -155,7 +185,7 @@ inline NvSiplCapInputFormatType get_input_format(const ModuleConfig& mod) {
 
 inline uint32_t get_cfa(const ModuleConfig& mod) {
 #if SIPL_V2
-    return get_first_vcInfo(get_first_coe_sensor(mod)).cfa;
+    return get_first_vcInfo(get_first_sensor(mod)).cfa;
 #else
     return mod.sensorInfo.vcInfo.cfa;
 #endif
@@ -163,7 +193,7 @@ inline uint32_t get_cfa(const ModuleConfig& mod) {
 
 inline uint32_t get_embedded_top_lines(const ModuleConfig& mod) {
 #if SIPL_V2
-    return get_first_vcInfo(get_first_coe_sensor(mod)).embeddedTopLines;
+    return get_first_vcInfo(get_first_sensor(mod)).embeddedTopLines;
 #else
     return mod.sensorInfo.vcInfo.embeddedTopLines;
 #endif
@@ -171,7 +201,7 @@ inline uint32_t get_embedded_top_lines(const ModuleConfig& mod) {
 
 inline uint32_t get_embedded_bottom_lines(const ModuleConfig& mod) {
 #if SIPL_V2
-    return get_first_vcInfo(get_first_coe_sensor(mod)).embeddedBottomLines;
+    return get_first_vcInfo(get_first_sensor(mod)).embeddedBottomLines;
 #else
     return mod.sensorInfo.vcInfo.embeddedBottomLines;
 #endif

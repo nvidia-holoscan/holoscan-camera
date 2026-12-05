@@ -12,6 +12,9 @@ Read [.ai-rules/avoid-generated-search.md](.ai-rules/avoid-generated-search.md)
 before searching or selecting repository context: generated build and packaging
 output is out of scope unless the task is about it.
 
+Read [.ai-rules/testing-diagnostics.md](.ai-rules/testing-diagnostics.md) before
+adding or modifying Python or C++ tests involving SDK errors or diagnostics.
+
 Start with [README.md](README.md) for the module overview and
 [DEVELOPER.md](DEVELOPER.md) for the layout, the `./holoscan_camera` wrapper
 commands, CMake builds without the wrapper, test labels, and packaging.

@@ -1,5 +1,11 @@
 # V4L2 capture operator
 
+The SDK 5.1 output contract promises YUYV, uint8, contiguous rank-two byte
+rows `[height, width * 2]`, with the selected host, pinned or device placement.
+This is byte-backed image storage. A pixel-array consumer expecting HWC must
+use an adapter; the Python preview emits host `[height, width, 2]` YUYV with
+an explicit HWC contract and accepts host or pinned input.
+
 V4L2 camera capture for Holoscan SDK 5.x on Linux. See the
 [module README](../../README.md) for SDK setup and build instructions.
 For Python setup, see the [Camera Python guide](../../python/README.md).
@@ -20,7 +26,21 @@ and application tests.
 
 | Operator | Implementation | Ports | Parameters |
 | --- | --- | --- | --- |
-| `V4l2CaptureOp` | C++, memory-mapped V4L2 capture | `frame`: `holoscan::schema::ImageT`, rank-2 `uint8` tensor of shape `[height, 2 * width]`, placed per `memory_kind` | `device`, `width`, `height`, `fps`, `frame_id`, `memory_kind` |
+| `V4l2CaptureOp` | C++, memory-mapped V4L2 capture | `frame`: `holoscan::schema::ImageT`, rank-2 `uint8` tensor of shape `[height, 2 * width]`, placed per `memory_kind`; `health`: `holoscan::schema::AcquisitionHealthT` | `device`, `width`, `height`, `fps`, `frame_id`, `memory_kind` |
+
+The `health` port carries the SDK's cumulative acquisition health for the current
+stream. It publishes once when each stream first has something to report, usually
+the first frame, then only after an anomaly, and resets with an incremented `epoch`
+when the stream restarts. `lost` counts gaps in the driver's buffer sequence.
+`dropped` counts dequeued frames the operator could not publish. `timeouts` counts
+each expiry of a non-fatal stall timeout after the first frame: three frame periods
+(at least 100 ms), where the period is the interval the previous frame ended, held
+between `1 / fps` and `4 / fps`. A UVC camera that lowers its rate for longer
+exposures in low light, down to a quarter of the requested rate, therefore stops
+counting a timeout per frame once it settles. At a requested 30 fps the timeout
+never exceeds about 400 ms: at that cap a 200 ms gap adds no timeouts, while a
+two-second gap adds five. Only time waiting on the device is measured; graph
+backpressure is excluded, and only a successfully dequeued frame ends an interval.
 
 `V4l2CaptureOp` opens `/dev/video*`, negotiates YUYV, streams via `mmap`, and publishes
 frames from a reader thread that wakes the operator through a notification source.

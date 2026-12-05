@@ -29,6 +29,7 @@ include("${CMAKE_CURRENT_SOURCE_DIR}/sipl_frame_metadata_flatbuffers.cmake")
 # carries a SIPLCaptureService into SIPLCaptureOp's row, once, in the library that owns the service.
 add_library(sipl_capture_op SHARED
     sipl_capture_op.cpp
+    sipl_platform_config.cpp
     sipl_capture_service.cpp
     sipl_capture_service_handle.cpp
     operator_catalog.cpp)
@@ -133,7 +134,8 @@ set_target_properties(sipl_capture_op PROPERTIES
     SOVERSION ${PROJECT_VERSION_MAJOR})
 
 install(FILES sipl_capture_op.hpp sipl_capture_service.hpp sipl_capture_service_handle.hpp
-    operator_catalog.hpp sipl_compat.hpp hsb_frame_metadata.hpp
+    operator_catalog.hpp sipl_compat.hpp sipl_platform_config.hpp hsb_frame_metadata.hpp
+    sipl_pixel_format.hpp
     DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/sipl_capture_op
     COMPONENT ${HOLOSCAN_CAMERA_INSTALL_COMPONENT})
 

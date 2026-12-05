@@ -19,11 +19,13 @@ string(REPLACE ";" ":" _sipl_l4t_libs_colon "${_sipl_l4t_libs}")
 # ---------------------------------------------------------------------------
 # SIPLCaptureOp -- interface unit tests (SIPL libs must be loadable; no camera needed)
 # ---------------------------------------------------------------------------
-add_executable(sipl_capture_op_test sipl_capture_op_test.cpp)
+add_executable(sipl_capture_op_test sipl_capture_op_test.cpp sipl_service_lifecycle_test.cpp
+    sipl_orchestration_test.cpp)
 
 target_link_libraries(sipl_capture_op_test PRIVATE
     holoscan::sipl_capture_op
     holoscan::core
+    $<$<BOOL:${NVSIPL_QUERY_LIB}>:${NVSIPL_QUERY_LIB}>
     GTest::gtest_main)
 
 target_link_options(sipl_capture_op_test PRIVATE
@@ -37,7 +39,20 @@ set_target_properties(sipl_capture_op_test PROPERTIES
 # that are mounted at runtime but absent in the build container.
 include(GoogleTest)
 gtest_discover_tests(sipl_capture_op_test
-    PROPERTIES LABELS "unit"
+    PROPERTIES LABELS "camera;sipl;unit"
+    DISCOVERY_MODE PRE_TEST)
+
+add_executable(sipl_platform_config_test sipl_platform_config_test.cpp)
+target_link_libraries(sipl_platform_config_test PRIVATE
+    holoscan::sipl_capture_op
+    GTest::gtest_main)
+target_link_options(sipl_platform_config_test PRIVATE
+    "LINKER:--allow-shlib-undefined"
+    "LINKER:--disable-new-dtags")
+set_target_properties(sipl_platform_config_test PROPERTIES
+    BUILD_RPATH "${_sipl_l4t_libs_colon}")
+gtest_discover_tests(sipl_platform_config_test
+    PROPERTIES LABELS "camera;sipl;unit"
     DISCOVERY_MODE PRE_TEST)
 
 # ---------------------------------------------------------------------------
@@ -57,7 +72,7 @@ set_target_properties(sipl_operator_catalog_test PROPERTIES
     BUILD_RPATH "${_sipl_l4t_libs_colon}")
 
 gtest_discover_tests(sipl_operator_catalog_test
-    PROPERTIES LABELS "unit"
+    PROPERTIES LABELS "camera;sipl;unit"
     DISCOVERY_MODE PRE_TEST)
 
 # ---------------------------------------------------------------------------
@@ -80,5 +95,5 @@ set_target_properties(sipl_capture_op_hardware_test PROPERTIES
     BUILD_RPATH "${_sipl_l4t_libs_colon}")
 
 gtest_discover_tests(sipl_capture_op_hardware_test
-    PROPERTIES LABELS "hardware"
+    PROPERTIES LABELS "camera;sipl;hardware"
     DISCOVERY_MODE PRE_TEST)

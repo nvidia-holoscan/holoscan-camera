@@ -13,7 +13,12 @@ import json
 import re
 from pathlib import Path
 
-DOCUMENTS = ("README.md", "DEVELOPER.md", "internal/docs/development.md")
+DOCUMENTS = (
+    "README.md",
+    "DEVELOPER.md",
+    "docs/README.md",
+    "internal/docs/development.md",
+)
 START = re.compile(r"^<!-- module-docs:([a-z-]+) -->$")
 END = re.compile(r"^<!-- /module-docs:([a-z-]+) -->$")
 TAG = re.compile(r"v(\d+)\.(\d+)\.(\d+)(?:-(ea\d+|rc\d+))?(?:\.post\d+)?")
@@ -26,7 +31,7 @@ def field(root, path, key):
     return data[key]
 
 
-def render(root, key):
+def render(root, key, document=None):
     if key == "sdk-source":
         tag = field(root, "docs/sdk-baseline.json", "sdk_source_tag")
         match = TAG.fullmatch(tag)
@@ -35,8 +40,26 @@ def render(root, key):
         label = f"{match[1]}.{match[2]}.{match[3]}"
         if match[4]:
             label += " " + match[4].upper()
+        if document == "docs/README.md":
+            render(
+                root, "sdk-ga-image"
+            )  # Validate the image before rendering either input.
+            image = field(root, "docs/ga-container.json", "planned_sdk_image")
+            return (
+                "The documentation helper reads two independent inputs:\n\n"
+                "| Input | Meaning | Camera 1.1 target |\n"
+                "| --- | --- | --- |\n"
+                "| `docs/sdk-baseline.json` | SDK source tag used in marked source-reference sections; "
+                f"this record contains only `sdk_source_tag`. | `{tag}` |\n"
+                "| `docs/ga-container.json` | Planned public SDK container image used in marked "
+                f"container-reference sections. | `{image}` |\n\n"
+                "When updating the SDK baseline, update both records together so `sdk_source_tag`\n"
+                "and the SDK version in `planned_sdk_image` stay synchronized (for example,\n"
+                f"`{tag}` and `{image.rsplit(':', 1)[1]}`). Keep the source and image references in separate\n"
+                "files because they identify different artifacts.\n"
+            )
         return (
-            f"The published SDK {label} source tag (`{tag}`) is one baseline; see the\n"
+            f"SDK {label} source baseline: `{tag}`. See the\n"
             f"[SDK {label} release notes](https://github.com/nvidia-holoscan/holoscan-sdk/releases/tag/{tag})\n"
             "for release details.\n"
         )
@@ -67,7 +90,7 @@ def render(root, key):
     raise ValueError(f"unknown documentation key: {key}")
 
 
-def rewrite(root, text):
+def rewrite(root, text, document=None):
     output = []
     active = None
     for line in text.splitlines(keepends=True):
@@ -77,7 +100,7 @@ def rewrite(root, text):
             if active:
                 raise ValueError("nested documentation marker")
             active = begin[1]
-            output.extend((line, render(root, active)))
+            output.extend((line, render(root, active, document)))
         elif end:
             if active != end[1]:
                 raise ValueError("unmatched documentation end marker")
@@ -103,7 +126,7 @@ def synchronize(root, write=False):
                 continue  # Public exports intentionally omit internal documents.
             raise ValueError(f"missing required document: {name}")
         original = path.read_text()
-        updated = rewrite(root, original)
+        updated = rewrite(root, original, document=name)
         if updated != original:
             changes[name] = updated
     if write:

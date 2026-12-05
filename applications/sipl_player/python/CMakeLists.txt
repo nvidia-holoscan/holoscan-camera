@@ -21,6 +21,10 @@ if(NOT CMAKE_CROSSCOMPILING)
         RESULT_VARIABLE _player_packages_missing OUTPUT_QUIET ERROR_QUIET TIMEOUT 10)
 endif()
 if(_player_packages_missing)
+    if(HOLOSCAN_CAMERA_REQUIRE_PYTHON_TEST_DEPENDENCIES)
+        message(FATAL_ERROR "The Python sipl_player tests are required, but CuPy or the SDK's "
+            "Vision or Visualization Python package is not importable")
+    endif()
     message(STATUS "Skipping the Python sipl_player tests: CuPy or the SDK's Vision or "
         "Visualization Python package is not importable")
     return()
@@ -33,7 +37,7 @@ function(add_sipl_player_python_validation name expected)
     set_tests_properties(python-camera.sipl-player-validate-${name} PROPERTIES
         ENVIRONMENT "PYTHONPATH=${_camera_python_path}"
         PASS_REGULAR_EXPRESSION "graph validation complete \\(${expected}\\)"
-        LABELS "python;sipl;plan;gpu" TIMEOUT 120)
+        LABELS "camera;python;sipl;plan;gpu" TIMEOUT 120)
 endfunction()
 add_sipl_player_python_validation(isp "isp, tiled")
 add_sipl_player_python_validation(raw "raw, tiled" --raw)
@@ -46,4 +50,4 @@ add_test(NAME python-camera.sipl-player
 set_tests_properties(python-camera.sipl-player PROPERTIES
     ENVIRONMENT
         "PYTHONPATH=${_camera_python_path};CUPY_CACHE_DIR=${CMAKE_BINARY_DIR}/cupy_cache"
-    LABELS "python;sipl;unit;gpu" TIMEOUT 300)
+    LABELS "camera;python;sipl;unit;gpu" TIMEOUT 300)

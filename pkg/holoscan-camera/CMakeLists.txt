@@ -15,7 +15,7 @@ if(PROJECT_IS_TOP_LEVEL OR HOLOSCAN_CAMERA_BUILD_DEB)
         VERSION     "${PROJECT_VERSION}"
         VENDOR      "NVIDIA"
         CONTACT     "jjomier@nvidia.com"
-        DEPENDS     "holoscan (>= 5.0.0)"
+        DEPENDS     "holoscan-core (>= 5.1.0~), holoscan-core (<< 5.2.0~)"
         COMPONENTS  "${HOLOSCAN_CAMERA_INSTALL_COMPONENT}"
         EXPORT_NAME "holoscan_camera_targets"
     )

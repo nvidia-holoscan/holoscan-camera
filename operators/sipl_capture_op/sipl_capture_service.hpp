@@ -28,8 +28,12 @@
 
 #include "sipl_capture_op/sipl_compat.hpp"
 #include "sipl_capture_op/hsb_frame_metadata.hpp"
+#include "sipl_capture_op/sipl_platform_config.hpp"
+#include "sipl_capture_op/sipl_pixel_format.hpp"
 
 namespace holoscan::camera {
+
+class ScopedSiplEnvironment;
 
 /**
  * @brief Manages a single NvSIPL camera session and per-camera capture resources.
@@ -43,11 +47,8 @@ namespace holoscan::camera {
  */
 class SIPLCaptureService : public std::enable_shared_from_this<SIPLCaptureService> {
  public:
-  // Values mirror hololink::csi::PixelFormat (RAW_10=1, RAW_12=2) so users of
-  // both projects can cast between the two.  RAW_8 is omitted: SIPL sensors
-  // only ever produce RAW10 or RAW12 and exposing an unreachable enumerator
-  // would be misleading.
-  enum class PixelFormat : std::uint8_t { kRaw10 = 1, kRaw12 = 2 };
+  // Preserve the service-qualified spelling for existing source consumers.
+  using PixelFormat = SIPLPixelFormat;
   // Values mirror hololink::csi::BayerFormat which in turn matches the NPP
   // NppiBayerGridPosition ordering (see nppdefs.html).
   enum class BayerFormat : std::uint8_t { kBggr = 0, kRggb = 1, kGbrg = 2, kGrbg = 3 };
@@ -83,7 +84,9 @@ class SIPLCaptureService : public std::enable_shared_from_this<SIPLCaptureServic
       std::uint32_t capture_queue_depth = 4,
       const std::string& nito_base_path = "/var/nvidia/nvcam/settings/sipl",
       std::uint32_t timeout_us = kDefaultTimeoutUs,
-      std::int32_t cuda_device = 0);
+      std::int32_t cuda_device = 0,
+      std::vector<std::uint16_t> link_masks = {},
+      std::vector<YUV422SensorOverride> yuv422_overrides = {});
 
   ~SIPLCaptureService();
 
@@ -99,6 +102,7 @@ class SIPLCaptureService : public std::enable_shared_from_this<SIPLCaptureServic
   [[nodiscard]] const std::vector<CameraInfo>& get_camera_info();
   // A copy of get_camera_info(), taken under the lock that the last operator's stop holds.
   [[nodiscard]] std::vector<CameraInfo> camera_info_snapshot();
+  /// Camera indices are ordered by the rig-wide NvSIPL sensor ID.
   [[nodiscard]] std::uint32_t camera_count();
   [[nodiscard]] bool uses_hsb_transport(std::uint32_t camera_index) const {
     return per_camera_state_.at(camera_index).hsb_transport_;
@@ -110,7 +114,9 @@ class SIPLCaptureService : public std::enable_shared_from_this<SIPLCaptureServic
   void remove_operator_ref();
 
   // Register (or clear, by passing {}) the per-operator notification callback.  The callback is
-  // invoked by the acquire thread each time a new frame is ready.
+  // invoked by the acquire thread each time a new frame is ready. Register after acquiring an
+  // operator reference; registration also notifies about a frame already waiting. Clearing is
+  // safe after initialization failure or teardown. Callbacks must not re-enter this service.
   void set_frame_ready_callback(std::uint32_t camera_index, std::function<void()> callback);
 
   enum class AcquireStatus : std::uint8_t { kOk, kTimeout, kError };
@@ -168,9 +174,26 @@ class SIPLCaptureService : public std::enable_shared_from_this<SIPLCaptureServic
   static void buffer_release_callback(void* cuda_ptr) noexcept;
 
  private:
+  friend class SIPLCaptureServiceTestAccess;
+
+  struct SensorEndpoint {
+    std::string module_name;
+    std::uint32_t sensor_id{};
+    std::uint32_t width{};
+    std::uint32_t height{};
+    std::uint32_t input_format{};
+    std::uint32_t pixel_order{};
+    std::uint32_t embedded_top_lines{};
+    std::uint32_t embedded_bottom_lines{};
+    bool hsb_transport{};
+    bool sensor_group_secondary{};
+  };
+
   struct PerCameraState {
     std::string output_name_;
     bool hsb_transport_{};
+    bool direct_capture_{};
+    bool yuv422_{};
     nvsipl::INvSIPLISPStatCustomInterface* isp_stats_{};
     nvsipl::NvSIPLPipelineQueues queues_;
     std::vector<NvSciBufObj> sci_bufs_icp_;
@@ -200,6 +223,8 @@ class SIPLCaptureService : public std::enable_shared_from_this<SIPLCaptureServic
 
   void init_cameras();
   void init_nvsipl();
+  void discover_sensor_endpoints();
+  void configure_pipelines();
   void init_nvsci();
   void fill_camera_info();
   void allocate_buffers(std::uint32_t camera_index,
@@ -234,6 +259,9 @@ class SIPLCaptureService : public std::enable_shared_from_this<SIPLCaptureServic
   std::uint32_t capture_queue_depth_;
   std::string nito_base_path_;
   std::uint32_t timeout_us_;
+  std::vector<std::uint16_t> link_masks_;
+  std::vector<YUV422SensorOverride> yuv422_overrides_;
+  std::unique_ptr<ScopedSiplEnvironment> driver_environment_;
 
   std::unique_ptr<nvsipl::INvSIPLCameraQuery> sipl_query_;
   sipl_compat::SystemConfig sipl_config_;
@@ -243,6 +271,7 @@ class SIPLCaptureService : public std::enable_shared_from_this<SIPLCaptureServic
   NvSciSyncModule sci_sync_module_{};
 
   std::vector<PerCameraState> per_camera_state_;
+  std::vector<SensorEndpoint> sensor_endpoints_;
   std::vector<CameraInfo> camera_info_;
 
   std::map<NvSciBufObj, CudaBufferMapping> cuda_mappings_;

@@ -2,7 +2,7 @@
 
 ## Release Artifacts
 
-The links below identify the Holoscan Camera 1.0 installation channels. Check
+The links below identify the Holoscan Camera 1.1 installation channels. Check
 individual channels for published artifacts.
 
 - **Documentation:** [Camera setup and supported platforms](README.md).
@@ -11,9 +11,106 @@ individual channels for published artifacts.
 - **C++ distribution:** `holoscan-camera` Debian package and installed CMake
   targets; see [build, test, and consume](README.md#build-test-and-consume).
 
-Source and binary builds require CUDA 13 and a compatible SDK installation
-containing `holoscan::sensor_io`. See
-[SDK setup](README.md#holoscan-sdk-50-setup) for prerequisites.
+Camera 1.1 requires CUDA 13 and a Holoscan SDK 5.1 installation containing
+`holoscan::sensor_io`. See [SDK setup](README.md#holoscan-sdk-setup) for prerequisites.
+
+## 1.1.0
+
+Holoscan Camera 1.1.0 is in development. Changes since
+[1.0.0](#100) are listed in this section.
+
+### New Features and Improvements
+
+- **Acquisition health:** V4L2, Argus, and SIPL capture operators now report
+  cumulative SDK 5.1 acquisition health through an optional `health` output.
+  Reports track sequence gaps, explicitly counted operator drops, and non-fatal
+  capture stalls. SIPL's `lost` includes gaps from unread service-buffer replacement
+  as well as device-side gaps; its `dropped` covers explicitly accounted compute-side
+  discards. Counts reset with an incremented stream `epoch` on
+  restart; updates are emitted initially and after anomalies, not every frame.
+  See [acquisition health](README.md#acquisition-health) and the backend guides
+  for their counter and stall-timing rules. Fatal capture deadlines and vendor
+  metadata retain their behavior.
+- **SIPL mixed rigs:** Added simultaneous RAW-to-NV12 and packed UYVY/YUYV
+  capture within one shared `SIPLCaptureService`. See the
+  [SIPL guide](operators/sipl_capture_op/README.md).
+
+- **Build hardening:** SIPL development-header installation in the Holoscan Camera
+  build container environment now verifies the pinned R39.2.1 archive checksum,
+  extracts only the required trees, and cleans up the temporary download directory.
+
+### API Changes
+
+- `V4l2CaptureOp`, `ArgusCaptureOp`, and `SIPLCaptureOp` add the optional typed
+  `health` output, carrying `holoscan::schema::AcquisitionHealthT`. Existing
+  frame and vendor metadata outputs remain available.
+- Builds now require Holoscan SDK 5.1. Python workflows also require matching
+  SDK Python bindings; C++-only builds do not. A compatible prerelease SDK
+  revision can be used until SDK 5.1.0 is tagged.
+- **SIPL graph source-compatibility break:** a default `SIPLCaptureOp` now
+  promises NV12, CUSTOM, YUYV or UYVY. Connecting it to a reader that accepts
+  fewer formats fails during graph construction with `GRAPH_FIELD_EDGE_CONFLICT`
+  at `add_flow()`, even if the graph compiled with SDK 5.0. This includes an
+  NV12-only reader such as `Nv12ToRgbOp` or a Holoviz NV12 layer, and a
+  CUSTOM-only reader such as `Raw10UnpackOp`. The default Tensor rank family
+  `{1, 2}` also conflicts with an exactly rank-one reader. Select the camera's
+  format with `frame_encoding` before adding flows; see the migration snippets
+  below. Rebuilding alone does not migrate these graphs.
+- Native capture contracts also reject known dtype and placement mismatches.
+- `SIPLCaptureOp` adds optional immutable `frame_encoding` selection in C++ and
+  Python. The default admits all supported formats; a fixed selection narrows
+  the contract and is checked at Discover and against acquired frames. Rebuild
+  C++ consumers for the changed constructor signature and object layout.
+- `SIPLCaptureService::PixelFormat` now aliases the shared `SIPLPixelFormat`
+  enum in `sipl_pixel_format.hpp`, which needs no Jetson/SIPL dependencies.
+  Existing source spellings and numeric values are preserved; rebuild native
+  consumers and bindings against the matching headers.
+- Preview and SIPL conversion outputs now declare pixel-array axes and encoding.
+  Python converter inputs reject wrong placement/encoding during graph
+  composition or compilation. `Raw10UnpackOp.bayer_encoding` accepts the four
+  Bayer names and requires recompilation when changed.
+
+- Added optional `link_masks` and `yuv422_overrides` constructor parameters
+  to `SIPLCaptureService` in C++ and Python. They select GMSL links and
+  configure per-sensor YUV422 overrides, respectively. Both default to empty.
+- The C++ constructor signature and service object layout changed. Rebuild
+  applications against matching Camera and SDK headers and libraries when
+  upgrading.
+
+#### SIPL graph migration
+
+For an existing `graph` and `service` configured to deliver NV12, construct the
+camera with a fixed encoding before connecting its frame output:
+
+```cpp
+auto camera = graph.op<holoscan::camera::SIPLCaptureOp>(
+    "camera", service, 0U, holoscan::MemoryKind::kCudaDevice,
+    holoscan::schema::ImageEncoding_NV12);
+```
+
+```python
+from holoscan_camera.operators import SIPLCaptureOp
+
+camera = graph.op(
+    SIPLCaptureOp, "camera", service=service, camera_index=0,
+    frame_encoding="nv12",
+)
+```
+
+This selects NV12 and rank-one byte backing. For RAW10 and `Raw10UnpackOp`,
+use `holoscan::schema::ImageEncoding_CUSTOM` in C++ or `frame_encoding="raw10"`
+in Python; this also selects rank one. Retain the existing CUDA output-device
+binding for device storage. Selection must match the service/camera mode; it
+does not convert frames or reconfigure capture. See the
+[SIPL migration guide](operators/sipl_capture_op/README.md#migrating-existing-sipl-graphs)
+for graph-level narrowing and Discover-time validation.
+
+### Bug Fixes
+
+| Issue | Component | Description |
+| --- | --- | --- |
+| — | Argus | Fixed CUDA context selection when `cuda_device` is not 0; capture now retains and releases the primary context for the configured device. |
+| — | Python packaging | Fixed metadata build dependencies for optional Argus/SIPL Python bindings and preserved their metadata codecs in wheels. |
 
 ## 1.0.0
 
@@ -113,7 +210,7 @@ Use the Holoscan SDK 5.0 constructor-capture and schema-generation APIs when
 rebuilding; early-access SDK revisions with the same `5.0.0` package version
 may lack those APIs. Schema generation requires the `SCHEMA`,
 `COMPATIBILITY_EPOCH`, and `MAX_SERIALIZED_SIZE` helper arguments as well as
-shared-pointer constructor captures. See [SDK setup](README.md#holoscan-sdk-50-setup).
+shared-pointer constructor captures. See [SDK setup](README.md#holoscan-sdk-setup).
 
 ### Runtime Behavior
 
@@ -225,6 +322,8 @@ version. Earlier prerelease CLI exports are no longer required.
 | — | SIPL | Fixed SIPL buffer lifetimes, matched-metadata preservation, RAW image offset, and active height. |
 | — | SIPL | Aligned the Python `SIPLCaptureService.timeout_us` default with the native 3,000,000 microseconds (3 seconds), replacing the Python binding's 1-second default. |
 
+## Current Known Limitations and Issues
+
 ### Known Limitations
 
 **Backend compatibility:** Support depends on the platform, BSP and camera.
@@ -256,10 +355,8 @@ sample quality flags and reject invalid frames; see
 
 | Issue | Component | Description |
 | --- | --- | --- |
-| 6801049 | SIPL | Capture from a single mapped VB1940 camera can fail on Jetson, including Jetson AGX Thor. Reports include device-tree access and camera-database parsing errors; the single-camera failure remains under investigation separately from stereo startup timing. |
-| 6934123 | SIPL | VB1940 stereo capture on Jetson AGX Thor with JetPack 7.2.1 can exceed `sipl_stereo_monitor`'s default 15-second startup timeout. Set `--startup-timeout-s 40`; this allowed the reported capture test to pass. It changes the application's startup allowance, not the service's per-frame wait, and does not establish a fix for intermittent startup stalls. |
-| 6854954 | SIPL | On Jetson Thor with Jetson Linux R39.2.1 and ISP enabled, synchronized VB1940 frames can report capture-start timestamps about 18 ms apart. This metadata discrepancy was reproduced in the native SIPL sample; the RAW-only control had close capture-start timestamps. It can mislead timestamp-based stereo checks and fusion. It does not establish physical exposure skew, and no common cause with the separate delivery delay in 6854955 has been established. |
-| 6714027 | SIPL | Stereo-synchronized SIPL capture with HSB VB1940 cameras can intermittently fail to start or stall, including on JetPack 7.2.1. Initial native-sample tests on JetPack 7.2.0 and 7.2.1 recorded 11–16 failures per 100 runs, with frames stopping within roughly the first five seconds. Streams reaching ten seconds remained stable in those tests; this observation is not a stability guarantee. Investigated Camera over Ethernet (CoE) failures include fatal capture timeouts following a PTP clock step during capture. Confirm PTP lock before starting capture to mitigate the clock-step failure path, and continue monitoring stream health. Separate ISP failures were also observed without PTP, so this is not a general workaround for startup stalls. See the [SIPL benchmarks and qualification results](operators/sipl_capture_op/benchmarks.md) for historical measurements. |
-| 6854955 | SIPL | On Jetson Thor with Jetson Linux R39.2.1, synchronized VB1940 stereo capture at 30 FPS can deliver the secondary camera frame about one frame period (33 ms) after the primary. The completion-queue receipt delay was reproduced with the native SIPL sample, including RAW-only output and independent readers, without Holoscan in the capture path. Receipt time was recorded immediately after the application's completion-queue `Get()` returned; internal enqueue time was not measured, leaving internal staging versus reader wake latency unresolved. This finding is distinct from the intermittent approximately 18 ms capture-start timestamp discrepancy in 6854954; no common cause is established. It adds stereo-pair latency even when throughput remains approximately 30 FPS; it does not establish sensor capture-time skew or ISP serialization. Qualify stereo-pair delivery latency for the application; no workaround preserving synchronization has been verified. |
+| 6714027 | SIPL | Stereo-synchronized SIPL capture with HSB VB1940 cameras can intermittently fail to start or stall shortly after startup, including on JetPack 7.2.1. Fatal capture timeouts can follow a PTP clock step during capture; confirm PTP lock before starting capture to avoid that path. Other startup stalls occur without PTP, so this is not a general workaround. See the [SIPL benchmarks and qualification results](operators/sipl_capture_op/benchmarks.md) for historical measurements. |
+| 6854955 | SIPL | On Jetson Thor with Jetson Linux R39.2.1, synchronized VB1940 stereo capture at 30 FPS can deliver the secondary camera frame about one frame period (33 ms) after the primary. This was reproduced with the native SIPL sample without Holoscan. Throughput stays near 30 FPS, but stereo-pair latency increases. Qualify stereo-pair delivery latency for the application; no workaround preserving synchronization has been verified. |
+| 6942399 | Build | The installed Camera Debian CMake exports require SIPL development headers at the absolute build-time path `/usr/src/jetson_sipl_api`. A consumer with matching headers staged elsewhere can fail to configure; the source build provides a path override that the installed export does not. |
 
 <!-- markdownlint-enable MD013 -->

@@ -9,6 +9,7 @@ holoscan_camera._sipl.PixelFormat.__nb_enum__
 holoscan_camera._sipl.SIPLCaptureService
 holoscan_camera._sipl.SIPLCaptureService.__new__
 holoscan_camera._sipl.SIPLCaptureService.list_available_configs
+holoscan_camera._sipl.YUV422SensorOverride
 holoscan_camera.operators.converters.Nv12ToRgbOp
 holoscan_camera.operators.converters.Raw10UnpackOp
 # The converters need CuPy, which the provider does not: without it, stubtest cannot import them.

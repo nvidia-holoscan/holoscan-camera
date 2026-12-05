@@ -119,10 +119,16 @@ def log_metadata(camera, record):
     print(f"    SIPL Metadata: start time={record.frame_capture_start_tsc}")
 
 
-def add_camera(graph, name, service, index):
+def add_camera(graph, name, service, index, frame_encoding="auto"):
     """Adds the SIPLCaptureOp of the service's camera `index`. Its frames stay on the GPU, the
     operator's default, which needs the device binding compile_player() gives them."""
-    return graph.op(SIPLCaptureOp, name, service=service, camera_index=index)
+    return graph.op(
+        SIPLCaptureOp,
+        name,
+        service=service,
+        camera_index=index,
+        frame_encoding=frame_encoding,
+    )
 
 
 def placeholder_cameras():
@@ -142,6 +148,11 @@ def placeholder_cameras():
 def compile_player(graph, args, service, cameras):
     """Builds and compiles the player's graph: every camera in `cameras` (the service's camera
     list), tiled left to right in one window."""
+    if any(
+        info.pixel_format in (hc.PixelFormat.UYVY, hc.PixelFormat.YUYV)
+        for info in cameras
+    ):
+        raise ValueError("sipl_player does not support packed-YUV cameras")
     if len(cameras) > _MAX_LAYERS:
         raise ValueError(
             f"one window shows at most {_MAX_LAYERS} cameras, the configuration has {len(cameras)}"
@@ -228,7 +239,13 @@ def compile_player(graph, args, service, cameras):
 
     for index, info in enumerate(cameras):
         to_display = mailbox if index == 0 else side_layer
-        camera = add_camera(graph, f"camera{index}", service, index)
+        camera = add_camera(
+            graph,
+            f"camera{index}",
+            service,
+            index,
+            frame_encoding="raw10" if args.raw else "nv12",
+        )
         bind_device(f"camera{index}", "frame")
 
         # Drains the camera's metadata records; prints them with --metadata. The first camera's
@@ -264,6 +281,10 @@ def compile_player(graph, args, service, cameras):
             # HoloViz's rgba16_unorm layer takes RGBA: generate an opaque alpha channel.
             generate_alpha=True,
             alpha_value=65535,
+        )
+        # RAW10 unpacking emits uint16 mosaics; generating alpha fixes this path to RGBA16.
+        graph.configure(demosaic.output).produces_field(
+            "encoding", ImageEncoding.RGBA16
         )
         bind_device(f"demosaic{index}", "output")
         graph.add_flow(camera.frame, unpack.input, **mailbox)

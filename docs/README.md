@@ -51,8 +51,39 @@ markup MDX compatible and validate with Fern after changing it.
 | External website availability | No remote URL reachability check. | Passing local link validation does not prove a GitHub page or external URL exists. |
 | Archived SDK docs and source checkouts | Apply the module overlay only to the current guide's temporary tree. | Archives and maintained source files are unchanged. |
 
-The repository README owns SDK setup and version-sync markers; update the SDK
-baseline with `tools/sync_doc_versions.py`.
+## SDK source and container references
+
+<!-- module-docs:sdk-source -->
+The documentation helper reads two independent inputs:
+
+| Input | Meaning | Camera 1.1 target |
+| --- | --- | --- |
+| `docs/sdk-baseline.json` | SDK source tag used in marked source-reference sections; this record contains only `sdk_source_tag`. | `v5.1.0` |
+| `docs/ga-container.json` | Planned public SDK container image used in marked container-reference sections. | `nvcr.io/nvidia/clara-holoscan/holoscan:v5.1.0-cuda13` |
+
+When updating the SDK baseline, update both records together so `sdk_source_tag`
+and the SDK version in `planned_sdk_image` stay synchronized (for example,
+`v5.1.0` and `v5.1.0-cuda13`). Keep the source and image references in separate
+files because they identify different artifacts.
+<!-- /module-docs:sdk-source -->
+
+These files drive documentation; they do not select CMake dependencies,
+Python requirements, CI pins, or the wrapper's runtime image. The wrapper owns
+its literal default, and internal development image selection remains separate.
+A source baseline or planned image is not a publication or qualification claim.
+
+After reviewing a source or image target, edit its JSON record, regenerate the
+marked README/developer-guide sections and the table above, then review the diff:
+
+```bash
+python3 tools/sync_doc_versions.py --write
+python3 tools/sync_doc_versions.py --check
+```
+
+The pre-commit hook runs the check. The helper preserves unmarked text, release
+history and runtime configuration. Generated source text identifies the baseline
+without asserting publication status. Actual public availability remains a
+separate service read-back and release gate.
 
 To validate from a public SDK checkout containing Camera documentation support:
 

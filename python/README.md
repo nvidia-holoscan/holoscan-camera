@@ -203,7 +203,7 @@ Select native operators explicitly, for example `-DOP_v4l2_capture_op=ON`.
 capture operator on. Selecting an application or package can also enable its
 required operators through the existing dependency rules.
 
-The Camera 1.0 release support policy applies to Python capture as well as
+The Camera 1.1 release support policy applies to Python capture as well as
 C++. The table below describes supported capture combinations, rather than
 which native extensions can be imported; see the
 [platform overview](../README.md#supported-platforms) and
@@ -361,6 +361,11 @@ rejected constructor arguments and output-port access. Pyright is required in
 this configuration and is included in `python/requirements-test.txt`; set
 `HOLOSCAN_CAMERA_PYRIGHT_EXECUTABLE` to select an explicit executable if needed.
 With stubs disabled, runtime tests remain enabled and Pyright is not required.
+
+Tests that need CuPy or the SDK's Vision and Visualization Python packages, such as
+the SIPL converter and `sipl_player` tests, are skipped when those packages are not
+importable. Set `HOLOSCAN_CAMERA_REQUIRE_PYTHON_TEST_DEPENDENCIES=ON` to make
+configuration fail instead.
 
 For each built optional backend, its runtime flag
 (`HOLOSCAN_CAMERA_RUN_ARGUS_TESTS` or `HOLOSCAN_CAMERA_RUN_SIPL_TESTS`) also enables

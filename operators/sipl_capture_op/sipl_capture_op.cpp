@@ -6,9 +6,12 @@
 #include <dlpack/dlpack.h>
 
 #include <algorithm>
+#include <array>
 #include <ctime>
+#include <format>
 #include <memory>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -19,8 +22,12 @@
 #include <holoscan/logger/logger.hpp>
 #include <holoscan/sensor_io/image_metadata.hpp>
 
+#include "acquisition_health/acquisition_health.hpp"
+#include "sipl_capture_op/sipl_acquisition_health.hpp"
 #include "sipl_capture_op/hsb_frame_metadata.hpp"
+#include "sipl_capture_op/packed_yuv422_layout.hpp"
 #include "sipl_capture_op/sipl_capture_service.hpp"
+#include "sipl_capture_op/sipl_frame_output.hpp"
 #include "sipl_capture_op/tsc_to_ns.hpp"
 
 namespace holoscan::camera {
@@ -205,15 +212,26 @@ SIPLFrameMetadataT make_sensor_metadata(const nvsipl::INvSIPLClient::ImageMetaDa
 
 }  // namespace
 
+// Every acquired frame is observed here, unlike published_frames_, which sees only published ones
+// so that a skipped frame degrades the next. That is what lets a skipped frame count as dropped
+// rather than lost.
+struct SIPLCaptureOp::HealthState : SIPLAcquisitionHealth {};
+
 // ---------------------------------------------------------------------------
 // Setup / contract
 // ---------------------------------------------------------------------------
 
-SIPLCaptureOp::SIPLCaptureOp(
-    std::shared_ptr<SIPLCaptureService> service,
-    std::uint32_t camera_index,
-    holoscan::MemoryKind memory_kind)
-    : service_(std::move(service)), camera_index_(camera_index), memory_kind_(memory_kind) {
+SIPLCaptureOp::SIPLCaptureOp(std::shared_ptr<SIPLCaptureService> service,
+                             std::uint32_t camera_index, holoscan::MemoryKind memory_kind,
+                             std::optional<holoscan::schema::ImageEncoding> frame_encoding)
+    : service_(std::move(service)),
+      camera_index_(camera_index),
+      memory_kind_(memory_kind),
+      frame_encoding_(frame_encoding),
+      health_state_(std::make_unique<HealthState>()) {
+  if (frame_encoding_ && !sipl_frame_encoding_supported(*frame_encoding_)) {
+    throw std::invalid_argument("SIPLCaptureOp: frame_encoding must be NV12, CUSTOM, YUYV or UYVY");
+  }
   if (!service_) {
     throw std::invalid_argument("SIPLCaptureOp: service must not be null");
   }
@@ -229,23 +247,20 @@ SIPLCaptureOp::SIPLCaptureOp(
   }
 }
 
+SIPLCaptureOp::~SIPLCaptureOp() = default;
+
 void SIPLCaptureOp::setup(holoscan::OperatorSpec& spec) {
-  static constexpr DLDataType kUInt8{ static_cast<uint8_t>(kDLUInt), 8, 1 };
-  static constexpr std::size_t kMaxFrameBytes = 64ULL * 1024ULL * 1024ULL;
-  spec.output(frame, "frame")
-      .max_emits_per_compute(1U)
-      .produces_tensor(holoscan::TensorOutputSpec{
-          .representation = {
-              .memory_kind = memory_kind_,
-              .dtype = kUInt8,
-          },
-          .bounds = holoscan::TensorBounds{
-              .max_rank = 1U,
-              .max_byte_span = kMaxFrameBytes,
-          },
-          .storage = holoscan::TensorOutputStorage::kRuntimePool,
-      });
+  auto& output = spec.output(frame, "frame");
+  output.max_emits_per_compute(1U).produces_tensor(
+      sipl_frame_output_spec(memory_kind_, frame_encoding_));
+  if (frame_encoding_) {
+    output.produces_field(holoscan::schema::ImageFields::encoding, {*frame_encoding_});
+  } else {
+    output.produces_field(holoscan::schema::ImageFields::encoding,
+                          std::span<const holoscan::schema::ImageEncoding>{kSiplFrameEncodings});
+  }
   spec.output(sensor_data, "sensor_data").max_emits_per_compute(1U);
+  spec.output(health, "health").max_emits_per_compute(1U);
   spec.notification_source(frame_ready_, "frame-ready").capacity(4U).sender_reference_capacity(1U);
 
   spec.lifecycle()
@@ -294,6 +309,14 @@ LifecycleStatus SIPLCaptureOp::on_discover(LifecycleContext& /*ctx*/) noexcept {
     }
     try {
       const auto info = service_->camera_info_snapshot().at(camera_index_);
+      const auto encoding = sipl_frame_encoding(info.pixel_format, service_->raw_output());
+      if (frame_encoding_ && encoding != *frame_encoding_) {
+        HOLOSCAN_LOG_ERROR(
+            "SIPLCaptureOp: camera {} discovered encoding {} disagrees with frame_encoding {}",
+            camera_index_, holoscan::schema::EnumNameImageEncoding(encoding),
+            holoscan::schema::EnumNameImageEncoding(*frame_encoding_));
+        return LifecycleStatus::kFatalFailure;
+      }
       embedded_top_lines_ = info.embedded_top_lines;
       raw_image_offset_ = info.offset;
       raw_image_height_ = info.height;
@@ -317,10 +340,8 @@ LifecycleStatus SIPLCaptureOp::on_allocate(LifecycleContext& /*ctx*/) noexcept {
 
 LifecycleStatus SIPLCaptureOp::on_arm(LifecycleContext& ctx) noexcept {
   return guards_.run<LifecycleStage::kArm>([this, &ctx]() noexcept -> LifecycleStatus {
-    // kArm owns only the notification sender. Everything on_stop tears down (callback,
-    // add_operator_ref) belongs in on_start: Core skips kArm on a kStart-requested restart and
-    // replays only kStop → kStart, so anything acquired here that kStop releases would not be
-    // re-acquired on restart.
+    // Re-arming must release the old generation's sender before claiming the single sender slot.
+    sender_ = {};
     auto sender = ctx.notification_sender(frame_ready_);
     if (!sender) {
       HOLOSCAN_LOG_ERROR("SIPLCaptureOp: failed to get notification sender: {}",
@@ -338,10 +359,17 @@ LifecycleStatus SIPLCaptureOp::on_start(LifecycleContext& /*ctx*/) noexcept {
     // and kStart is the minimal suffix Core replays on a kStop+kStart restart (kArm is skipped).
     // Resetting here guarantees the tracker is fresh after every restart without relying on kArm.
     published_frames_.reset();
+    // Same reasoning: the health counts follow SIPL's per-start sequence, so each start after the
+    // first begins a new epoch.
+    health_state_->start();
     hsb_gate_.reset();
     // kStop/kStart restarts can reset HSB to board-relative time without kRelease.
     clock_discipline_.bind(holoscan::ClockId{});
+    bool acquired_ref = false;
     try {
+      // Hold a service reference before registering: a restart rebuilds camera state here.
+      service_->add_operator_ref();
+      acquired_ref = true;
       service_->set_frame_ready_callback(camera_index_, [this]() {
         if (auto result = sender_.post(); !result) {
           const auto code = result.error().code;
@@ -353,9 +381,15 @@ LifecycleStatus SIPLCaptureOp::on_start(LifecycleContext& /*ctx*/) noexcept {
           }
         }
       });
-      service_->add_operator_ref();
     } catch (const std::exception& e) {
       service_->set_frame_ready_callback(camera_index_, {});
+      if (acquired_ref) {
+        try {
+          service_->remove_operator_ref();
+        } catch (const std::exception& cleanup_error) {
+          HOLOSCAN_LOG_ERROR("SIPLCaptureOp: start cleanup failed: {}", cleanup_error.what());
+        }
+      }
       HOLOSCAN_LOG_ERROR("SIPLCaptureOp: start failed: {}", e.what());
       return LifecycleStatus::kFatalFailure;
     }
@@ -452,6 +486,15 @@ holoscan::expected<void, holoscan::Error> SIPLCaptureOp::compute(
       img_meta.frameSeqNumInfo.frameSeqNumValid
           ? img_meta.frameSeqNumInfo.frameSequenceNumber
           : local_seq;
+  HealthState& health_state = *health_state_;
+  // The fallback ID correlates payloads only; loss and stall inference require device evidence.
+  const auto health_observation = health_state.observe(
+      seq, img_meta.frameSeqNumInfo.frameSeqNumValid,
+      tsc_to_ns(img_meta.frameCaptureTSC, kArmCntfrq));
+  // Diagnostics never fail an activation; see acquisition_health::publish_if_changed.
+  const auto publish_health = [this, &health_state]() {
+    static_cast<void>(acquisition_health::publish_if_changed(health, health_state.monitor));
+  };
 
   // HSDK Image::header means exposure start. HSB first-data time instead marks
   // data reaching the FPGA, before host reception. It is not a calibrated
@@ -484,6 +527,8 @@ holoscan::expected<void, holoscan::Error> SIPLCaptureOp::compute(
                             unusable_hsb_timestamp_reason(acquired.hsb_metadata, realtime),
                             skipped);
         }
+        health_state.monitor.record_drop(health_observation);
+        publish_health();
         return {};
       }
       case HsbTimestampGate::Decision::kFail:
@@ -500,7 +545,9 @@ holoscan::expected<void, holoscan::Error> SIPLCaptureOp::compute(
     return holoscan::make_unexpected(holoscan::Error{
         holoscan::ErrorCode::kFailure, "SIPLCaptureOp: frame capture end timestamp is unavailable"});
   }
-  // LifecycleContext cannot resolve the graph clock yet; prime at first usable compute.
+  // Primed at the first usable frame rather than in a lifecycle stage, although any forward stage
+  // could resolve the clock: the HSB gate above reads settled() as "a usable frame has arrived this
+  // stream", so priming at kStart would report the initial PTP wait as skipped frames.
   ensure_clock_settled(context);
   const auto capture_time = clock_discipline_.project(*source_timestamp);
   if (!capture_time) {
@@ -514,7 +561,7 @@ holoscan::expected<void, holoscan::Error> SIPLCaptureOp::compute(
     options.flags |= holoscan::SampleFlags::kInvalid;
   }
 
-  // Detect NV12 (ISP output) vs RAW Bayer (direct CSI output).  Any other format is an error.
+  // Detect ISP NV12, direct RAW Bayer, or direct packed YUV422 capture.
   const bool is_nv12 = (acquired.plane_count >= 2U) &&
                        (acquired.plane_color_format[0] == NvSciColor_Y8) &&
                        (acquired.plane_color_format[1] == NvSciColor_V8U8);
@@ -523,8 +570,13 @@ holoscan::expected<void, holoscan::Error> SIPLCaptureOp::compute(
       (acquired.plane_color_format[0] == NvSciColor_X2Rc10Rb10Ra10_Bayer10BGGR) ||
       (acquired.plane_color_format[0] == NvSciColor_X2Rc10Rb10Ra10_Bayer10GRBG) ||
       (acquired.plane_color_format[0] == NvSciColor_X2Rc10Rb10Ra10_Bayer10GBRG);
+  const bool is_uyvy = acquired.plane_count == 1U &&
+                       acquired.plane_color_format[0] == NvSciColor_U8Y8V8Y8;
+  const bool is_yuyv = acquired.plane_count == 1U &&
+                       acquired.plane_color_format[0] == NvSciColor_Y8U8Y8V8;
+  const bool is_yuv422 = is_uyvy || is_yuyv;
 
-  if (!is_nv12 && !is_raw10) {
+  if (!is_nv12 && !is_raw10 && !is_yuv422) {
     return holoscan::make_unexpected(holoscan::Error{
         holoscan::ErrorCode::kFailure,
         "SIPLCaptureOp: unsupported buffer color format"});
@@ -543,10 +595,35 @@ holoscan::expected<void, holoscan::Error> SIPLCaptureOp::compute(
 
   // For NV12 the consumer needs both Y and UV planes; wrap the full buffer.
   // For RAW10 wrap only the active rows (pitch × active height); the embedded rows are skipped
-  // at the copy source below rather than published.
-  const std::int64_t tensor_bytes = is_nv12
-      ? static_cast<std::int64_t>(acquired.buffer_size)
-      : static_cast<std::int64_t>(acquired.plane_pitch[0]) * raw10_active_height;
+  // at the copy source below rather than published. Packed YUV excludes the final row's padding
+  // so the copy fits the exact addressed span of the strided Tensor loan.
+  std::optional<PackedYuv422Layout> packed_layout;
+  if (is_yuv422) {
+    try {
+      packed_layout = packed_yuv422_layout(acquired.plane_width[0], acquired.plane_height[0],
+                                           acquired.plane_pitch[0]);
+    } catch (const std::invalid_argument& error) {
+      return holoscan::make_unexpected(
+          holoscan::Error{holoscan::ErrorCode::kInvalidArgument, error.what()});
+    }
+  }
+  // Bound RAW10's pitch * active_height before multiplying so the byte span cannot overflow.
+  if (is_raw10 && acquired.plane_pitch[0] >
+                      kSiplMaxFrameBytes / static_cast<std::uint64_t>(raw10_active_height)) {
+    return holoscan::make_unexpected(
+        holoscan::Error{holoscan::ErrorCode::kInvalidArgument,
+                        "SIPLCaptureOp: frame exceeds the 64 MiB output contract"});
+  }
+  const std::int64_t tensor_bytes = packed_layout
+      ? packed_layout->byte_span
+      : is_nv12 ? static_cast<std::int64_t>(acquired.buffer_size)
+                : static_cast<std::int64_t>(acquired.plane_pitch[0]) * raw10_active_height;
+
+  if (tensor_bytes <= 0 || static_cast<std::uint64_t>(tensor_bytes) > kSiplMaxFrameBytes) {
+    return holoscan::make_unexpected(
+        holoscan::Error{holoscan::ErrorCode::kInvalidArgument,
+                        "SIPLCaptureOp: frame exceeds the 64 MiB output contract"});
+  }
 
   // Read all metadata that requires the SIPL buffer's CPU mapping BEFORE the tensor copy,
   // so the buffer can be released as soon as the copy is done.
@@ -595,8 +672,21 @@ holoscan::expected<void, holoscan::Error> SIPLCaptureOp::compute(
   // and the Bayer phase itself is already available out-of-band from
   // SIPLCaptureService::CameraInfo::bayer_format, which every consumer of this rig already reads
   // to configure capture.
-  const holoscan::schema::ImageEncoding desc_encoding =
-      is_nv12 ? holoscan::schema::ImageEncoding_NV12 : holoscan::schema::ImageEncoding_CUSTOM;
+  const holoscan::schema::ImageEncoding desc_encoding = is_nv12
+      ? holoscan::schema::ImageEncoding_NV12
+      : is_yuyv ? holoscan::schema::ImageEncoding_YUYV
+      : is_uyvy ? holoscan::schema::ImageEncoding_UYVY
+                : holoscan::schema::ImageEncoding_CUSTOM;
+
+  if (frame_encoding_ && desc_encoding != *frame_encoding_) {
+    return holoscan::make_unexpected(
+        holoscan::Error{holoscan::ErrorCode::kInvalidArgument,
+                        std::format("SIPLCaptureOp: camera {} captured encoding {} disagrees with "
+                                    "frame_encoding {}",
+                                    camera_index_,
+                                    holoscan::schema::EnumNameImageEncoding(desc_encoding),
+                                    holoscan::schema::EnumNameImageEncoding(*frame_encoding_))});
+  }
 
   // Single-exposure sensor values; zero when the sensor does not report them.
   const std::int64_t desc_exposure_ns =
@@ -610,15 +700,21 @@ holoscan::expected<void, holoscan::Error> SIPLCaptureOp::compute(
           : 0.0f;
 
   // Copy the SIPL buffer into a pool-allocated tensor at the placement the compiled plan froze.
-  static constexpr DLDataType kUInt8{ static_cast<uint8_t>(kDLUInt), 8, 1 };
+  static constexpr DLDataType kUInt8 = holoscan::dtype::kUInt8;
   const std::array<int64_t, 1> loan_shape{ tensor_bytes };
 
-  auto loan = frame.allocate_tensor(
-      holoscan::TensorLoanRequest{ .shape = loan_shape, .dtype = kUInt8 });
+  const holoscan::TensorLoanRequest request = packed_layout
+      ? holoscan::TensorLoanRequest{.shape = packed_layout->shape, .dtype = kUInt8,
+                                    .byte_strides =
+                                        std::span<const std::int64_t>{packed_layout->byte_strides}}
+      : holoscan::TensorLoanRequest{.shape = loan_shape, .dtype = kUInt8};
+  auto loan = frame.allocate_tensor(request);
   if (!loan) {
     const auto code = loan.error().code;
     if (code == holoscan::ErrorCode::kResourceExhausted) {
       HOLOSCAN_LOG_WARN("SIPLCaptureOp: tensor pool exhausted; dropping frame");
+      health_state.monitor.record_drop(health_observation);
+      publish_health();
       return {};
     }
     return holoscan::make_unexpected(std::move(loan).error());
@@ -638,8 +734,14 @@ holoscan::expected<void, holoscan::Error> SIPLCaptureOp::compute(
   // RAW10 copies starting past the embedded top rows, matching the active-only tensor_bytes
   // computed above; raw_cpu_ptr itself stays unshifted, since HSB metadata parsing above reads
   // from the start of the full buffer, which is a separate boundary from SIPL's embedded lines.
+  if (is_raw10 && (acquired.plane_offset[0] > acquired.buffer_size ||
+                   raw_image_offset_ > acquired.buffer_size - acquired.plane_offset[0])) {
+    return holoscan::make_unexpected(holoscan::Error{
+        holoscan::ErrorCode::kInvalidArgument, "SIPLCaptureOp: RAW offset exceeds capture buffer"});
+  }
   const std::uint64_t copy_offset = is_raw10
-      ? acquired.plane_offset[0] + raw_image_offset_ : 0;
+      ? acquired.plane_offset[0] + raw_image_offset_
+      : is_yuv422 ? acquired.plane_offset[0] : 0;
   if (copy_offset > acquired.buffer_size ||
       static_cast<std::uint64_t>(tensor_bytes) > acquired.buffer_size - copy_offset) {
     return holoscan::make_unexpected(holoscan::Error{
@@ -709,8 +811,7 @@ holoscan::expected<void, holoscan::Error> SIPLCaptureOp::compute(
   descriptor.roi_offset_y     = is_raw10 ? static_cast<std::int32_t>(embedded_top_lines_) : 0;
   descriptor.exposure_time_ns = desc_exposure_ns;
   descriptor.gain             = desc_gain;
-  // NV12 is 2-plane; provide explicit per-plane layout so consumers can locate the UV plane.
-  // RAW10 is single-plane; leave plane_layouts empty and defer to the tensor strides.
+  // Only multi-plane NV12 needs plane records. Packed YUV422 carries pitch in Tensor strides.
   if (is_nv12) {
     // Chroma is subsampled by two vertically; image.fbs rounds an odd extent up so the last luma
     // row keeps a chroma row of its own, hence (desc_height + 1) / 2 rather than desc_height / 2.
@@ -735,8 +836,11 @@ holoscan::expected<void, holoscan::Error> SIPLCaptureOp::compute(
   }
   if (auto fr = frame.emit_tensor(std::move(*loan), descriptor, options); !fr) {
     HOLOSCAN_LOG_ERROR("SIPLCaptureOp: frame.emit_tensor failed: {}", fr.error().message);
+    health_state.monitor.record_drop(health_observation);
+    publish_health();
     return fr;
   }
+  health_state.monitor.record(health_observation, options.flags, seq, *capture_time);
 
   // After the frame: sensor_data is correlated to this frame's identity, so it must not be
   // published when the frame itself was not.
@@ -745,6 +849,7 @@ holoscan::expected<void, holoscan::Error> SIPLCaptureOp::compute(
   if (auto sr = sensor_data.emit(std::move(metadata), options); !sr) {
     HOLOSCAN_LOG_WARN("SIPLCaptureOp: failed to emit sensor_data: {}", sr.error().message);
   }
+  publish_health();
   return {};
 }
 
