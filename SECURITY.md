@@ -78,13 +78,12 @@ The principal security boundaries are:
    contents.
 3. **Camera-frame disclosure through sample output:** `sipl_frame_saver` writes
    raw frames and sidecars to a directory that defaults to `/tmp/sipl_frames`.
-   Before capture starts, it creates the directory with mode `0700` or checks
-   that an existing directory is owned by the current user with no group or
-   other permissions. Symlink output directories are rejected. Parent paths
-   must be trusted; the default relies on `/tmp` having its normal sticky bit.
+   Directory and file permissions follow the process umask; the sample does
+   not enforce private permissions or validate ownership and symlinks. On a
+   multi-user host, other local users may be able to read captured frames.
    `tools/decode_sipl_frame.py` writes decoded images beside the input unless
    another output path is chosen; operators must also protect any exported
-   copies or decoded images written outside the private capture directory.
+   copies or decoded images written outside the capture directory.
 4. **Build-input substitution:** The image build downloads the Jetson SIPL API
    archive from `developer.nvidia.com` without a pinned checksum.
    `install_argus_build_deps.sh` checks Argus package hashes against the
@@ -117,6 +116,20 @@ The principal security boundaries are:
   at build time.
 - Secrets are supplied by the deployment environment and are not committed to
   the repository.
+
+## Accepted Sample-Output Risk
+
+The project accepts the residual local-disclosure risk of the frame saver's
+default output permissions as an operator-managed concern for this local
+sample application. This does not imply that captured frames are non-sensitive
+or that hosts are single-user. Operators handling sensitive frames or using
+shared hosts should select a trusted, user-owned private directory with
+`--output-dir` and set `umask 077` before capture. Verify existing directory
+and file permissions separately: umask affects newly created entries, not
+existing ones. Do not reuse an untrusted or symlinked output path. Apply the
+same protection to decoded images and exported copies. Review this acceptance
+if the sample becomes an unattended service or output paths become controlled
+by untrusted users.
 
 ## Dependency and Distribution Security
 

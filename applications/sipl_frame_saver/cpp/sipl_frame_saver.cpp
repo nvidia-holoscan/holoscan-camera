@@ -44,6 +44,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <filesystem>  // NOLINT(build/c++17)
 #include <fstream>
 #include <iostream>
 #include <memory>
@@ -71,8 +72,6 @@
 
 #include <sipl_capture_op/sipl_capture_op.hpp>
 #include <sipl_capture_op/sipl_capture_service.hpp>
-
-#include "private_output_directory.hpp"  // NOLINT(build/include_subdir)
 
 namespace mm = holoscan::camera;
 
@@ -158,6 +157,7 @@ class FrameSaverOp final : public holoscan::Operator<FrameSaverParams> {
 
   void start() override {
     const auto& p = params();
+    std::filesystem::create_directories(p.output_dir);
     HOLOSCAN_LOG_INFO("FrameSaverOp: saving up to {} frames to {}",
                       p.max_frames, p.output_dir);
   }
@@ -422,7 +422,6 @@ Options parse_options(int argc, char** argv) {
 // ---------------------------------------------------------------------------
 
 int run(const Options& opts) {
-  mm::prepare_private_output_directory(opts.output_dir);
   auto status = std::make_shared<SaveStatus>();
 
   auto service = std::make_shared<mm::SIPLCaptureService>(
