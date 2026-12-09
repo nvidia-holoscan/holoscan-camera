@@ -41,7 +41,7 @@ Options:
   --camera-index N       Zero-based camera index within the rig (default: 0)
   --cuda-device N        CUDA device ordinal for NvSci buffer import (default: 0)
   --frames N             Number of frames to save then stop (default: 5)
-  --output-dir DIR       Output directory; created if absent (default: /tmp/sipl_frames)
+  --output-dir DIR       Private output directory; created if absent (default: /tmp/sipl_frames)
   --isp                  Request NV12/ISP output instead of RAW10 (raw_output=false)
   --timeout-s SEC        Seconds to wait for --frames to complete (default: 60)
   -h, --help             Show this help text
@@ -49,6 +49,14 @@ Options:
 
 The sample configs in [`applications/config/sipl`](../config/sipl) (`vb1940_single.json`,
 `vb1940_dual.json`, `vb1940_stereo.json`) all run the VB1940 at 30 FPS.
+
+The output directory is created with owner-only access (`0700`) before capture
+starts. An existing directory must be owned by the current user and have no
+group or other permissions; symlinks are rejected. If a previous run left a
+shared directory, choose a new private `--output-dir`, or inspect its ownership
+and contents before making it private with `chmod 700`. The application does
+not change permissions on existing directories. Use trusted parent directories;
+the default `/tmp` relies on the host's normal sticky-directory protection.
 
 ## Run
 

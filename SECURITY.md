@@ -77,10 +77,14 @@ The principal security boundaries are:
    This module does not authenticate the camera or verify the JSON or NITO
    contents.
 3. **Camera-frame disclosure through sample output:** `sipl_frame_saver` writes
-   raw frames to a directory that defaults to `/tmp/sipl_frames`, and
-   `tools/decode_sipl_frame.py` writes decoded images beside the input. On a
-   multi-user host those files can be readable by other local users unless the
-   operator chooses a private directory and permissions.
+   raw frames and sidecars to a directory that defaults to `/tmp/sipl_frames`.
+   Before capture starts, it creates the directory with mode `0700` or checks
+   that an existing directory is owned by the current user with no group or
+   other permissions. Symlink output directories are rejected. Parent paths
+   must be trusted; the default relies on `/tmp` having its normal sticky bit.
+   `tools/decode_sipl_frame.py` writes decoded images beside the input unless
+   another output path is chosen; operators must also protect any exported
+   copies or decoded images written outside the private capture directory.
 4. **Build-input substitution:** The image build downloads the Jetson SIPL API
    archive from `developer.nvidia.com` without a pinned checksum.
    `install_argus_build_deps.sh` checks Argus package hashes against the
@@ -115,6 +119,16 @@ The principal security boundaries are:
   the repository.
 
 ## Dependency and Distribution Security
+
+The project accepts the residual risk of trusting NVIDIA-operated HTTPS
+package services for the Argus build inputs and the version-pinned Holoscan
+CLI bootstrap. Argus package hashes come from the same service as the package
+bytes, so they do not independently protect against compromise of that service.
+The CLI bootstrap is not hash-locked, including its transitive dependencies.
+Its `--extra-index-url` configuration also permits resolution from the
+configured primary pip index; it does not enforce NVIDIA-only package sources.
+Review this acceptance if package-source policy or release-integrity
+requirements change.
 
 New or upgraded third-party dependencies must have their license and
 redistribution terms reviewed before integration. Components distributed with
